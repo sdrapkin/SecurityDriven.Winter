@@ -12,6 +12,8 @@ Under the hood, it is a random-access authenticated-encryption construction buil
 
 📖 [**Read the full WINTER v1 Specification**](https://github.com/sdrapkin/SecurityDriven.Winter/blob/master/Winter%20v1%20spec.md)
 
+📖 [**WINTER Architecture Decision Records (ADR)**](https://github.com/sdrapkin/SecurityDriven.Winter/blob/master/Winter%20ADR.md)
+
 ## Why WINTER?
 
 * **Zero-Worry Hyperscale (Up to Yottabytes):** Automatic key rotation is built directly into the protocol around a 1 MiB epoch. Under the default 64 KiB profile (`W1-B16`), WINTER sustains **136 ZiB** of global data volume (`<= 2^-32` advantage); under the 1 MiB bulk profile (`W1-B20`), it reaches **32 YiB** of global volume and single messages up to **16 YiB** with single-use keys. Across all profiles, WINTER supports up to `2^94` global messages (`< 2^-32`).
