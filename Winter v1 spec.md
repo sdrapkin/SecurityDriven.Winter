@@ -614,8 +614,8 @@ Adv_block / Adv_IV  approx  (Q * 2^r * CL / 2^137) / (Q * 2^r / (CL * 2^97))
 
 | Scaling Axis | Governing Term | WINTER v1 Capacity |
 | :--- | :--- | :--- |
-| **Users and Keys (`U`)** | `256`-bit `UK`/`CEK`, `512`-bit `DKM` | No practical limit (`Adv < 2^-128` at `2^64` keys). |
-| **Global Messages (`q_se`)** | `256`-bit `RMS` (`q_se^2 / 2^257`) & `u_cek` ceiling | **`2^96` global messages** at `< 2^-64` (`2^112` at `< 2^-32`) for the `RMS` collision term in isolation; **`<= 2^95`** (`<= 2^-32`) and **`<= 2^75`** (`< 2^-48` non-volume budget) under the AES-256 multi-user key bound at `p = 2^128`. |
+| **Users and Keys (`U`)** | `256`-bit `UK`/`CEK`, `512`-bit `DKM` | No practical limit (key-collision `Adv < 2^-128`; multi-user key-search `Adv approx 2^-64` at `2^64` keys and `p = 2^128`). |
+| **Global Messages (`q_se`)** | `256`-bit `RMS` (`q_se^2 / 2^257`) & `u_cek` ceiling | **`2^96` global messages** at `< 2^-64` (`2^112` at `< 2^-32`) for the `RMS` collision term in isolation; **`<= 2^94`** (`< 2^-32`) and **`<= 2^75`** (`< 2^-48` non-volume budget) under the AES-256 multi-user key bound at `p = 2^128`. |
 | **Maximum Single Message Size** | `64`-bit `CHN` (`2^64` chunks) | **64 ZiB** (`W1-B12`), **1.00 YiB** (`W1-B16`), **16.0 YiB** (`W1-B20`). |
 | **Encryption-Volume Budget `Q` (`<= 2^-32`)** | `Adv_IV + Adv_block` | **514 EiB** (`W1-B12`), **136 ZiB** (`W1-B16`), **32.0 YiB** (`W1-B20`). |
 | **Encryption-Volume Budget `Q` (`<= 2^-48`)** | `Adv_IV + Adv_block` | **8.03 PiB** (`W1-B12`), **2.12 EiB** (`W1-B16`), **512 EiB** (`W1-B20`). |
