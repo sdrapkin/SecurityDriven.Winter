@@ -61,7 +61,7 @@ Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOUL
 | `MCV` | 32 B | Message commitment verifier (context-committing header tag). |
 | `k` | int | Chunk-size exponent (`k = log2(CL)`), valid for `12 <= k <= 24`. |
 | `CL` | `2^k` B | Maximum plaintext chunk length (`4,096` to `16,777,216` B). |
-| `r` | int | Auto-coupled epoch shift: `r = max(0, 20 - k)`. |
+| `r` | int | Auto-coupled epoch shift: `r = max(0, 20 - k)` (`0 <= r <= 8`). |
 | `CHN` | `uint64` | Zero-based chunk number (`0 <= CHN <= 2^64 - 1`). |
 | `EpochID` | `uint64` | Key epoch identifier: `CHN >> r`. |
 | `LCF` | 1 B | Last chunk flag (`0x00` non-last, `0x01` final). |
@@ -98,7 +98,7 @@ Producing a full 64-byte (`HashLen`) `DKM` via `HKDF-Extract` satisfies RFC 5869
 * **Rust (`aws-lc-rs`, `fips`):** `Salt::new(HKDF_SHA512, &salt).extract(uk)` (or `Prk::new_less_safe(HKDF_SHA512, &dkm_bytes)` in workers; zeroize `dkm_bytes` after import and on `MCV` mismatch). Expand via `dkm.expand(&[b"WM"], KeyType32)?.fill(&mut mcv)?` and `dkm.expand(&[b"WE", &epoch_id.to_le_bytes()], &AES_256_GCM)?.fill(&mut cek)?`. Encrypt with `RandomizedNonceKey::new(&AES_256_GCM, &cek)` (zeroize `cek`) + `seal_in_place_separate_tag`, copying `nonce.as_ref()` and `tag.as_ref()`. Decrypt with `Nonce::try_assume_unique_for_key(&buf[..12])?` + `open_in_place`.
 * **Windows CNG / .NET:** In .NET, use `HKDF.Extract(HashAlgorithmName.SHA512, uk, salt, dkm)`, `HKDF.Expand`, and `new AesGcm(cek, 16)` (.NET 8+). In CNG (`BCRYPT_HKDF_ALGORITHM`, Win 10 1709+), set `BCRYPT_HKDF_HASH_ALGORITHM = BCRYPT_SHA512_ALGORITHM` **before** `BCRYPT_HKDF_SALT_AND_FINALIZE`, then call `BCryptKeyDerivation` with `KDF_HKDF_INFO` (`"WM"` / `"WE" || EpochID`). Because `BCRYPT_HKDF_SALT_AND_FINALIZE` keeps `DKM` opaque, remote workers must re-run `StartDec` or import external `DKM` via `BCRYPT_HKDF_PRK_AND_FINALIZE`. Because `BCryptEncrypt` / `AesGcm` take a caller-supplied random nonce, FIPS compliance depends on the target Windows/.NET Security Policy.
 * **Java 25+ (`javax.crypto.KDF`, JEP 510):** `KDF.getInstance("HKDF-SHA512")` with `extractOnly()` and `deriveKey("HmacSHA512", ...)` (or `"Generic"`) -> 64 B `dkmKey`, then `expandOnly(dkmKey, info, 32)` (`deriveData` for `MCV`, `deriveKey("AES", ...)` for `CEK`). When omitting `GCMParameterSpec` on encrypt, verify 12 B IV / 128-bit tag via `cipher.getParameters()` and re-call `cipher.init` per chunk. On `SunPKCS11`, omitting `GCMParameterSpec` does NOT guarantee token-internal IV generation unless the provider maps to PKCS#11 v3.0 `CKG_GENERATE_RANDOM`. `KDF` and `Cipher` are not thread-safe.
-* **PKCS#11 v3.0+ HSMs:** Set `prfHashMechanism = CKM_SHA512` (not `CKM_SHA512_HMAC`), `hSaltKey = CK_INVALID_HANDLE`, and verify `hUK` key-type / `CKA_ALLOWED_MECHANISMS`.
+* **PKCS#11 v3.0+ HSMs:** Set `prfHashMechanism = CKM_SHA512` (not `CKM_SHA512_HMAC`), `hSaltKey = CK_INVALID_HANDLE`, and verify `hUK` key-type / `CKA_ALLOWED_MECHANISMS`. Existing `CKK_AES` HSM keys generally cannot be reused directly as `hUK` for `CKM_HKDF_DERIVE`; provision `hUK` as `CKK_HKDF` or `CKK_GENERIC_SECRET`.
   * *Extract `hDKM`:* `C_DeriveKey(CKM_HKDF_DERIVE)` (`bExtract=TRUE, bExpand=FALSE, ulSaltType=CKF_HKDF_SALT_DATA, pSalt=salt, ulSaltLen=102, pInfo=NULL, ulInfoLen=0`; `CKA_KEY_TYPE=CKK_HKDF` or `CKK_GENERIC_SECRET`, `CKA_VALUE_LEN=64, CKA_TOKEN=FALSE, CKA_DERIVE=TRUE, CKA_SENSITIVE=TRUE, CKA_EXTRACTABLE=FALSE`). Session-scoped `hDKM` cannot be exported to remote workers.
   * *Expand `MCV` / `hCEK`:* Both use `bExtract=FALSE, bExpand=TRUE, ulSaltType=CKF_HKDF_SALT_NULL, pSalt=NULL, ulSaltLen=0`. For `MCV`: `CKM_HKDF_DATA` (`CKO_DATA`, 32 B, `pInfo="WM"`, `ulInfoLen=2`) -> read `CKA_VALUE` and `C_DestroyObject`. For `hCEK`: `CKM_HKDF_DERIVE` (`CKK_AES`, 32 B, `pInfo="WE"||encode_le64(EpochID)`, `ulInfoLen=10`; `CKA_TOKEN=FALSE, CKA_ENCRYPT=TRUE` or `CKA_DECRYPT=TRUE, CKA_SENSITIVE=TRUE, CKA_EXTRACTABLE=FALSE`).
   * *AEAD & Cleanup:* `C_MessageEncryptInit` + `C_EncryptMessage` with `CK_GCM_MESSAGE_PARAMS` (`ulParameterLen=sizeof(...)`, `ivGenerator=CKG_GENERATE_RANDOM`, `ulIvFixedBits=0, ulIvLen=12, ulTagBits=128`) and `pAssociatedData=chunk_ad` (`ulAssociatedDataLen=9`); writes `CTX` only and returns `IV`/`TAG` in `pIv`/`pTag`. Decrypt with `C_MessageDecryptInit` + `CKG_NO_GENERATE`, wiping output on `CKR_AEAD_DECRYPT_FAILED`. Call `C_Message*Final` on rotation, close, **and error paths**; `C_DestroyObject` on `hCEK` eviction/close and `hDKM` mismatch/close. Test `ulPlaintextLen = 0` (`TV-01`, `TV-05`) and buffer aliasing on target firmware.
@@ -178,7 +178,7 @@ Byte 0   Byte 32  Byte 64                   Byte 64 + (N-1)*(CL+28)
 2. Initialize `CHN = 0` and loop:
    * Accumulate up to `S` bytes via `ReadUpTo(in_stream, S)` until `S` bytes or true EOF. Do NOT treat a short `read()` on a socket/pipe as `LCF = 0x01`, and distinguish I/O errors (`EINTR`, `EIO`, non-blocking `None`) from EOF.
    * `bytes_read == S`: verify `CHN < 2^64 - 1`, decrypt `(CHN, 0x00)`, emit `CL` bytes, increment `CHN`.
-   * `28 <= bytes_read < S`: decrypt `(CHN, 0x01)`, emit `bytes_read - 28` bytes, verify no trailing bytes in the current member, and finish.
+   * `28 <= bytes_read < S`: decrypt `(CHN, 0x01)`, verify no trailing bytes in the current member, emit `bytes_read - 28` bytes, and finish.
    * `bytes_read < 28`: abort with truncation error.
 
 ### 6.3 O(1) Random-Access Validation and Indexing
@@ -248,7 +248,7 @@ function StartDec(profile_label, UK, AD, Header):
 
 
 function DeriveEpochKey(DKM, CHN, r):
-    if |DKM| != 64 or CHN < 0 or CHN > 2^64 - 1: return ERROR
+    if |DKM| != 64 or CHN < 0 or CHN > 2^64 - 1 or r < 0 or r > 8: return ERROR
     info = ASCII("WE") || encode_le64(CHN >> r)                      // 10 B
     return HKDF_Expand_SHA512(prk = DKM, info = info, L = 32)        // 32 B
 ```
@@ -295,7 +295,7 @@ function DecChunk(profile, DKM, CHN, LCF, WireChunk):
 
 ### 7.5 Stateful Sequential Stream Wrappers (1-Slot Epoch Cache)
 
-For sequential I/O when `r > 0`, maintain a 1-slot cache of `(last_epoch_id, gcm_ctx)` (or raw `CEK` / HSM handle `hCEK` per Section 4.2; bypass when `r == 0`). Any error in `Update` or `Finalize` MUST permanently close and zeroize `StreamEncryptor`. Bounded `O(CL)` memory in `Update` assumes bounded input slices (or an `out_stream` sink). In `StreamDecryptAll`, the trailing-byte probe runs after `Write(out_stream, ptx)` and can block on unclosed streams or read byte 0 of a concatenated member; multi-member adapters SHOULD frame members externally.
+For sequential I/O when `r > 0`, maintain a 1-slot cache of `(last_epoch_id, gcm_ctx)` (or raw `CEK` / HSM handle `hCEK` per Section 4.2). When `r == 0`, bypass caching and destroy each single-use `gcm_ctx` immediately after the chunk completes. Any error in `Update` or `Finalize` MUST permanently close and zeroize `StreamEncryptor`. Bounded `O(CL)` memory in `Update` assumes bounded input slices (or a streaming `out_stream` sink). In `StreamDecryptAll`, the trailing-byte probe runs before `WriteAll(out_stream, ptx)` on `lcf == 0x01` and can block on unclosed streams or read byte 0 of a concatenated member; multi-member adapters SHOULD frame members externally.
 
 ```text
 struct EpochCache:
@@ -308,7 +308,7 @@ function DestroyCache(cache):
 
 function GetGCMContext(cache, DKM, CHN, r):
     epoch_id = CHN >> r
-    if not cache.has_key or cache.last_epoch_id != epoch_id:
+    if r == 0 or not cache.has_key or cache.last_epoch_id != epoch_id:
         CEK = DeriveEpochKey(DKM, CHN, r)
         if CEK == ERROR: return ERROR
         DestroyCache(cache)
@@ -340,6 +340,7 @@ function StreamEncryptor.Update(self, data):
         gcm = GetGCMContext(self.cache, self.DKM, self.chn, self.profile.r)
         if gcm == ERROR: self.Abort(); return ERROR
         res = gcm.EncryptRandomIV(ad = encode_le64(self.chn) || 0x00, ptx = self.buf)
+        if self.profile.r == 0: DestroyCache(self.cache)
         if res == ERROR: self.Abort(); return ERROR
         (IV, CTX, TAG) = res
         Zeroize(self.buf); clear self.buf
@@ -384,16 +385,18 @@ function StreamDecryptAll(profile, UK, AD, in_stream, out_stream):
                   iv = chunk[0..11], ad = encode_le64(chn) || lcf,
                   ctx = chunk[12 .. |chunk| - 17], tag = chunk[|chunk| - 16 .. |chunk| - 1]
               )
+        if profile.r == 0: DestroyCache(cache)
         if ptx == AUTH_FAIL: Zeroize(DKM); DestroyCache(cache); return ERROR
 
-        write_res = Write(out_stream, ptx)
-        Zeroize(ptx)
-        if write_res == ERROR: Zeroize(DKM); DestroyCache(cache); return ERROR
         if lcf == 0x01:
             trailing = ReadUpTo(in_stream, 1)
             if trailing == IO_ERROR or trailing != empty:
-                Zeroize(DKM); DestroyCache(cache); return ERROR
-            break
+                Zeroize(ptx); Zeroize(DKM); DestroyCache(cache); return ERROR
+
+        write_res = WriteAll(out_stream, ptx)
+        Zeroize(ptx)
+        if write_res == ERROR: Zeroize(DKM); DestroyCache(cache); return ERROR
+        if lcf == 0x01: break
         chn = chn + 1
 
     Zeroize(DKM); DestroyCache(cache)
@@ -439,8 +442,8 @@ For `r >= 1`, `Adv_block / Adv_IV approx (CL / 1 MiB)^2` (at `k = 19, r = 1`, `2
 | Scaling Axis | Governing Term | WINTER v1 Capacity |
 | :--- | :--- | :--- |
 | **Users and Keys (`U`)** | `256`-bit `UK`/`CEK`, `512`-bit `DKM` | No practical limit (key-collision `Adv < 2^-128`; multi-user key-search `Adv <= 2^-63` at `2^64` keys and `p = 2^128`). |
-| **Global Messages (`q_se`)** | `256`-bit `RMS` (`q_se^2 / 2^257`) & `u_cek` ceiling | **`2^96` global messages** at `< 2^-64` (`2^112` at `< 2^-32`) for `RMS` collision in isolation; **`<= 2^94`** (`< 2^-32`) and **`<= 2^75`** (`< 2^-48` non-volume budget) under the AES-256 multi-user key bound at `p = 2^128`. |
-| **Structural Single-Message Limit** | `64`-bit `CHN` (`2^64` chunks) | **64 ZiB** (`W1-B12`), **1.00 YiB** (`W1-B16`), **16.0 YiB** (`W1-B20`). *(Framing limit; usable size is bounded by the deployment-level global volume budget `Q`, which is smaller than `2^64 * CL` for every profile except `W1-B19` and `W1-B20`.)* |
+| **Global Messages (`q_se`)** | `256`-bit `RMS`, `u_cek` ceiling & `Adv_block` | **`2^96` global messages** at `< 2^-64` (`2^112` at `< 2^-32`) for `RMS` collision in isolation; **`<= 2^94`** (`< 2^-32` key/salt ceiling for empty messages; non-empty messages are jointly bounded by `Adv_block` and `Q`) and **`<= 2^75`** (`< 2^-48` non-volume budget) at `p = 2^128`. |
+| **Structural Single-Message Limit** | `64`-bit `CHN` (`2^64` chunks) | **64 ZiB** (`W1-B12`), **1.00 YiB** (`W1-B16`), **16.0 YiB** (`W1-B20`). *(Framing limit; usable size is bounded by the deployment-level global volume budget `Q`, which is smaller than `2^64 * CL` for every profile at `<= 2^-48`, and for all profiles except `W1-B19` and `W1-B20` at `<= 2^-32`.)* |
 | **Encryption-Volume Budget `Q` (`<= 2^-32`)** | `Adv_IV + Adv_block` (volume terms) | **514 EiB** (`W1-B12`), **136 ZiB** (`W1-B16`), **32.0 YiB** (`W1-B20`). |
 | **Encryption-Volume Budget `Q` (`<= 2^-48`)** | `Adv_IV + Adv_block` (volume terms; `< 2^-47` total with max non-volume ceilings) | **8.03 PiB** (`W1-B12`), **2.12 EiB** (`W1-B16`), **512 EiB** (`W1-B20`). |
 | **Context Commitment (`ra-CMT`)** | `256`-bit `MCV` + `512`-bit `ADH` | **`2^128` work** (full 128-bit collision resistance). |
@@ -451,11 +454,12 @@ For `r >= 1`, `Adv_block / Adv_IV approx (CL / 1 MiB)^2` (at `k = 19, r = 1`, `2
 
 * **Constant-Time & Zeroization:** Compare `hdr_MCV` and `exp_MCV` in constant time. Zeroize `DKM` on `MCV` mismatch, and zeroize `DKM`, `CEK`, staging buffers, and GCM contexts on eviction, error, or close. GC runtimes (Go, Java, .NET, Python) cannot guarantee physical zeroization; use native FIPS modules or HSMs where strict memory hygiene is required.
 * **No Unauthenticated Plaintext Release:** Buffer each chunk and verify its 16-byte GCM tag before emitting plaintext; wipe speculative buffers on failure. Streaming callers needing whole-message atomicity MUST stage output until `LCF = 0x01` succeeds at EOF.
-* **Root Key Pre-Processing:** `UK` MUST be a 32-byte uniform key. Extract DH/ECDH secrets via SP 800-56C Rev. 2 (HMAC-SHA-512); ML-KEM-1024 outputs a 32-byte uniform secret (SP 800-56C extraction RECOMMENDED for transcript binding); stretch passwords via SP 800-132 (PBKDF2-HMAC-SHA-512) or Argon2id (non-FIPS). Note that `MCV` serves as an offline verifier for `(UK, AD)` guesses, making strong stretching parameters essential for password-derived keys.
+* **Root Key Pre-Processing & Key Rotation:** `UK` MUST be a 32-byte uniform key. Extract DH/ECDH secrets via SP 800-56C Rev. 2 (HMAC-SHA-512); ML-KEM-1024 outputs a 32-byte uniform secret (SP 800-56C extraction RECOMMENDED for transcript binding); stretch passwords via SP 800-132 (PBKDF2-HMAC-SHA-512) or Argon2id (non-FIPS). Because `MCV` serves as an offline verifier for `(UK, AD)` guesses, strong stretching parameters are essential for password-derived keys. For `UK` rotation, store Key IDs out-of-band (optionally binding `key_id` into `AD`) and avoid timing or error oracles during multi-key trial decryption via `MCV`.
+* **Delegated `DKM` Security Boundaries:** `DKM` is a full read/write capability for its message; a compromised reader worker holding `DKM` can forge valid chunks for any `CHN` of that message. Parallel encryption workers sharing a delegated `DKM` MUST enforce disjoint `CHN` partitioning externally to preserve the write-once-per-`CHN` invariant (Section 7.4).
 * **No Position Commitment (`ra-CMT-p`) & Rollback Protection:** AES-GCM is not key-committing, so a malicious encryptor knowing `UK` can craft a chunk valid at two `CHN`s; authenticate chunk hashes externally if that threat model applies. Whole-object rollback under the same `(profile, UK, AD)` is outside stateless AEAD; include an object ID and version/generation in `AD` for mutable objects.
 * **HKDF Separation Rationale:** Separating `DKM` (`HKDF-Extract`), `MCV` (`HKDF-Expand("WM")`), and `CEK` (`HKDF-Expand("WE" || EpochID)`) preserves HSM/Java CSP boundaries (non-extractable keys vs. public data), satisfies RFC 5869 §2.3 (`|PRK| == HashLen`), and matches the 2-HMAC cost of single-call `key || commitment` slicing.
 * **VM Snapshot / Clone / Fork Safety:** Duplicated DRBG state across VM snapshots, live clones, or `fork()` causes `(CEK, IV)` reuse under AES-GCM, leaking plaintext XORs and recovering the GHASH authentication key `H`. Deployments MUST ensure OS/module DRBG reseeding on fork/snapshot (`VMGENID`, `MADV_WIPEONFORK`) and SHOULD request prediction resistance for `RMS` where supported. Even with DRBG reseeding, resuming a live `StreamEncryptor` across two clones encrypts two plaintexts at the same `CHN` under the same `CEK` (which `W1-B20` `r = 0` cannot isolate); never continue an in-flight encryption session across a snapshot or clone.
-* **Thread Safety, Caching, Errors & Zero-Copy:** Stateless `EncChunk`/`DecChunk` are lock-free; random-access readers SHOULD use per-thread or lock-sharded LRU caches mapping `EpochID -> AES256_GCM_Context` (or `CEK`/`hCEK` per Section 4.2). Return a single opaque decryption error to untrusted callers and SHOULD rate-limit repeated decryption failures per object/key where feasible. For zero-copy I/O, allocate one `CL + 28` B buffer (`buf[0..12]` IV, `buf[12..12+len]` PTX/CTX, `buf[12+len..28+len]` TAG; note Go overlap and PKCS#11 aliasing caveats in Section 4.2) and keep 9 B `chunk_ad` on the stack.
+* **Thread Safety, DRBG Contention, Caching, Errors & Zero-Copy:** Stateless `EncChunk`/`DecChunk` are lock-free; high-throughput `W1-B12` encryption SHOULD use thread-local DRBG instances to avoid lock contention. Random-access readers SHOULD use per-thread or lock-sharded LRU caches mapping `EpochID -> AES256_GCM_Context` (or `CEK`/`hCEK` per Section 4.2). Return a single opaque decryption error to untrusted callers and SHOULD rate-limit repeated decryption failures per object/key where feasible. For zero-copy I/O, allocate one `CL + 28` B buffer (`buf[0..12]` IV, `buf[12..12+len]` PTX/CTX, `buf[12+len..28+len]` TAG; note Go overlap and PKCS#11 aliasing caveats in Section 4.2) and keep 9 B `chunk_ad` on the stack.
 
 ---
 
@@ -491,13 +495,13 @@ Conforming implementations MUST pass all 22 test groups (`TV-01` through `TV-22`
 | `TV-12` | Wrong `AD`/label | `W1-B16` | `TV-03` with `AD=""` or `W1-B12` | N/A | `StartDec` fails (`ra-CMT`). |
 | `TV-13` | Intra-epoch swap | `W1-B12` | Swap `CHN=0, 1` of `3*CL` msg | `AD_1` | `DecChunk` fails GCM auth. |
 | `TV-14` | Truncated final | `W1-B12` | Drop empty `CHN=1` of `TV-05` | `AD_1` | Stream and `validate_and_index` reject. |
-| `TV-15` | Trailing byte | `W1-B16` | `TV-02 + 0x00`; mock non-monotonic reader | `""` | Fails GCM auth on EOF stream and framing guard on mock reader. |
+| `TV-15` | Trailing byte | `W1-B16` | `TV-02 + 0x00`; mock non-monotonic reader | `""` | Fails GCM auth on EOF stream and framing guard on mock reader (without emitting final chunk). |
 | `TV-16` | Non-canonical last | `W1-B12` | `S`-byte chunk with `LCF=1` | `AD_1` | `DecChunk` rejects. |
 | `TV-17` | Short ciphertext | `W1-B12` | `63`, `64`, `91` B | `""` | Stream and `validate_and_index` reject `< 92` B. |
 | `TV-18` | Payload flip | `W1-B16` | Flip bit in `IV`, `CTX`, `TAG` of `TV-03` | `AD_1` | `DecChunk` and stream fail GCM auth. |
 | `TV-19` | Cross-epoch swap | `W1-B16` | Swap `CHN=0` and `CHN=16` in `TV-07` | `AD_1` | `DecChunk` fails GCM auth. |
 | `TV-20` | `CHN == 2^64-1` | `W1-B12`, `W1-B20` | `LCF=0` vs `LCF=1` (`TV-20c`: `W1-B12`, `19` B; `TV-20d`: `W1-B20`) | `AD_1` | Rejects `LCF=0`, accepts `LCF=1`; `TV-20c` and `TV-20d` match §10.3 hex. |
-| `TV-21` | Validation & abort | Various | Bad `UK`/`Header`/labels/non-int `k`/`LCF`/lengths/bounds; IV fail in `update`/`finalize`; `None` read | `AD_1` | Rejects all invalid inputs; `StreamEncryptor` aborts permanently on error. |
+| `TV-21` | Validation & abort | Various | Bad `UK`/`Header`/labels/non-int `k`/`r`/`LCF`/lengths/bounds; IV fail in `update`/`finalize`; `None` read | `AD_1` | Rejects all invalid inputs; `StreamEncryptor` aborts permanently on error. |
 | `TV-22` | `AD` & 1-B stream | `W1-B12` | `100` B (`TV-22-AD111..129`); `4,113` B (`CL + 17`, 1-B streaming, `TV-22-1B`) | `det(111..129)`; `AD_1` | SHA-512 block boundaries & short-read accumulation round-trip; digests match §10.3. |
 
 ### 10.3 Frozen Reference Test Vector Outputs
@@ -644,7 +648,7 @@ class _Reader(Protocol):
 
 
 class _Writer(Protocol):
-    def write(self, data: bytes, /) -> int: ...
+    def write(self, data: bytes, /) -> Optional[int]: ...
 
 
 @dataclass(frozen=True)
@@ -706,6 +710,8 @@ def derive_epoch_key(dkm: bytes, chn: int, r: int) -> bytes:
         raise WinterError("DKM must be exactly 64 bytes")
     if not isinstance(chn, int) or isinstance(chn, bool) or not (0 <= chn <= MAX_UINT64):
         raise WinterError("CHN out of uint64 range")
+    if not isinstance(r, int) or isinstance(r, bool) or not (0 <= r <= 8):
+        raise WinterError("Shift r must be an integer in [0, 8]")
     return _hkdf_expand_sha512_32(dkm, b"WE" + struct.pack("<Q", chn >> r))
 
 
@@ -816,6 +822,8 @@ class _EpochCache:
         self._gcm: Optional[AESGCM] = None
 
     def get(self, chn: int) -> AESGCM:
+        if self._r == 0:
+            return AESGCM(derive_epoch_key(self._dkm, chn, 0))
         epoch_id = chn >> self._r
         if self._last_epoch != epoch_id or self._gcm is None:
             self._gcm = AESGCM(derive_epoch_key(self._dkm, chn, self._r))
@@ -871,7 +879,6 @@ class StreamEncryptor:
                 self._buf.extend(mv[pos : pos + take])
                 pos += take
                 if len(self._buf) == cl:
-                    # Stream-level overflow guard (verified by inspection; exercised via TV-20a)
                     if self._chn == MAX_UINT64:
                         raise WinterError("Chunk counter overflow")
                     gcm, iv = self._cache.get(self._chn), self._next_iv(self._chn)
@@ -909,6 +916,15 @@ def _read_up_to(stream: _Reader, n: int) -> bytes:
     return bytes(buf)
 
 
+def _write_all(stream: _Writer, data: bytes) -> None:
+    mv, pos, total = memoryview(data), 0, len(data)
+    while pos < total:
+        written = stream.write(bytes(mv[pos:]))
+        if written is None or written <= 0:
+            raise WinterError("Short or non-blocking write failure")
+        pos += written
+
+
 def stream_decrypt(profile: Profile, uk: bytes, ad: bytes, in_stream: _Reader, out_stream: _Writer) -> None:
     header = _read_up_to(in_stream, HEADER_LEN)
     if len(header) != HEADER_LEN:
@@ -919,7 +935,6 @@ def stream_decrypt(profile: Profile, uk: bytes, ad: bytes, in_stream: _Reader, o
         while True:
             chunk = _read_up_to(in_stream, stride)
             if len(chunk) == stride:
-                # Stream-level overflow guard (verified by inspection; exercised via TV-20b)
                 if chn == MAX_UINT64:
                     raise WinterError("Chunk counter overflow")
                 lcf = 0
@@ -931,10 +946,10 @@ def stream_decrypt(profile: Profile, uk: bytes, ad: bytes, in_stream: _Reader, o
                 ptx = cache.get(chn).decrypt(chunk[:IV_LEN], chunk[IV_LEN:], struct.pack("<QB", chn, lcf))
             except InvalidTag as exc:
                 raise WinterError("Chunk authentication failed") from exc
-            out_stream.write(ptx)
+            if lcf == 1 and _read_up_to(in_stream, 1):
+                raise WinterError("Unexpected trailing bytes after final chunk")
+            _write_all(out_stream, ptx)
             if lcf == 1:
-                if _read_up_to(in_stream, 1):
-                    raise WinterError("Unexpected trailing bytes after final chunk")
                 break
             chn += 1
     finally:
@@ -1002,6 +1017,10 @@ class _NonBlockingNoneReader:
 def run_test_suite() -> None:
     uk, rms, ad1 = bytes(range(32)), bytes(range(0xA0, 0xC0)), b"winter-v1-test-associated-data"
     p4k, p64k, p1m, p16m = (Profile.from_label(lbl) for lbl in ("W1-B12", "W1-B16", "W1-B20", "W1-B24"))
+
+    for k in range(12, 25):
+        pr = Profile.from_label(f"W1-B{k:02d}")
+        assert pr.cl == (1 << k) and pr.r == max(0, 20 - k)
 
     adh1 = _compute_adh(ad1)
     hdr_ref, dkm_ref = start_enc(p64k, uk, ad1, _test_rms=rms)
@@ -1099,7 +1118,9 @@ def run_test_suite() -> None:
     _expect_fail(lambda: validate_and_index(p4k, len(ct05) - 28), "TV-14a trunc")
     _expect_fail(lambda: _decrypt_bytes(p4k, uk, ad1, ct05[:-28]), "TV-14b trunc")
     _expect_fail(lambda: _decrypt_bytes(p64k, uk, b"", ct02 + b"\x00"), "TV-15a trailing")
-    _expect_fail(lambda: stream_decrypt(p64k, uk, b"", _NonMonotonicTrailingReader(ct02, b"\x00"), io.BytesIO()), "TV-15b trailing")
+    out_trail = io.BytesIO()
+    _expect_fail(lambda: stream_decrypt(p64k, uk, b"", _NonMonotonicTrailingReader(ct02, b"\x00"), out_trail), "TV-15b trailing")
+    assert out_trail.getvalue() == b""
 
     dkm05 = start_dec(p4k, uk, ad1, ct05[:64])
     _expect_fail(lambda: dec_chunk(p4k, dkm05, 0, 1, ct05[64 : 64 + s4k]), "TV-16 full last")
@@ -1137,6 +1158,8 @@ def run_test_suite() -> None:
     for lbl in ("W1-B11", "W1-B25", "w1-b16", "W1-B١٢", "W1-B１２", "W1-B1", 123):
         _expect_fail(lambda x=lbl: Profile.from_label(x), f"TV-21b {lbl!r}")  # type: ignore[arg-type]
     _expect_fail(lambda: Profile.from_k(12.5), "TV-21b2")  # type: ignore[arg-type]
+    for bad_r in (-1, 9, True):
+        _expect_fail(lambda x=bad_r: derive_epoch_key(dkm05, 0, x), f"TV-21b3 r={bad_r!r}")
     for lcf in (0x02, 0xFF, True, False):
         _expect_fail(lambda x=lcf: enc_chunk(p4k, dkm05, 0, x, b"x"), "TV-21c")
         _expect_fail(lambda x=lcf: dec_chunk(p4k, dkm05, 0, x, ct05[64 : 64 + s4k]), "TV-21d")
