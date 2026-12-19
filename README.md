@@ -14,7 +14,7 @@ Under the hood, it is a random-access authenticated-encryption construction buil
 
 ## Why WINTER?
 
-* **Zero-Worry Hyperscale (Up to Yottabytes):** Automatic key rotation is built directly into the protocol around a 1 MiB epoch. Under the default 64 KiB profile (`W1-B16`), WINTER sustains **136 ZiB** of global data volume (`<= 2^-32` advantage); under the 1 MiB bulk profile (`W1-B20`), it reaches **32 YiB** of global volume, single messages up to **16 YiB** with single-use keys, and up to `2^94` global messages (`< 2^-32`).
+* **Zero-Worry Hyperscale (Up to Yottabytes):** Automatic key rotation is built directly into the protocol around a 1 MiB epoch. Under the default 64 KiB profile (`W1-B16`), WINTER sustains **136 ZiB** of global data volume (`<= 2^-32` advantage); under the 1 MiB bulk profile (`W1-B20`), it reaches **32 YiB** of global volume and single messages up to **16 YiB** with single-use keys. Across all profiles, WINTER supports up to `2^94` global messages (`< 2^-32`).
 
 * **Ciphertext Indistinguishability (Looks Like Random Noise):** Every byte WINTER writes to disk or sends over the wire is computationally indistinguishable from uniform random data. There are no magic headers, version numbers, sentinel bytes, or cleartext chunk lengths, preventing protocol fingerprinting and metadata leakage.
 
@@ -43,7 +43,7 @@ The schemes below solve related but not identical problems, ranging from single-
 | Scheme | Primary Scope | Random Access | Indistinguishable from Random | Key / Context Commitment | Scale & Wearout Limit | FIPS 140-3 Posture |
 | :--- | :--- | :---: | :---: | :---: | :--- | :--- |
 | **WINTER** | Streaming & random-access AEAD | ✅ **Yes** (`O(1)`) | ✅ **Yes** | ✅ **Yes** (32 B `MCV`) | `2^64` chunks (up to **16 YiB**/msg at `W1-B20`); **514 EiB to 32 YiB** global budget | **FIPS-oriented** (module-generated random IVs, IG C.H Scen. 2) |
-| [**Snowflake FLOE-GCM**](https://c2sp.org/FLOE) | Streaming & random-access AEAD | ✅ **Yes** | ❌ **No** (10 B header + 4 B length/sentinel) | ✅ **Yes** (32 B tag) | `2^40` segments; ~**32 EiB** typical volume budget | Implementable on validated modules (verify KDF/IV policy) |
+| [**Snowflake FLOE-GCM**](https://c2sp.org/FLOE) | Streaming & random-access AEAD | ✅ **Yes** | ❌ **No** (10 B header + 4 B length/sentinel) | ✅ **Yes** (32 B tag) | `2^40` segments; **0.12 to 16 EiB** global budget (`<= 2^-32`, peaking at 1 MiB; spec quotes 32 EiB) | Implementable on validated modules (verify KDF/IV policy) |
 | [**C2SP Cobblestone-256**](https://c2sp.org/chunked-encryption) | Streaming & random-access AEAD | ✅ **Yes** | ✅ **Yes** | ✅ **Yes** (32 B tag) | **4 PiB** max message (`2^38` chunks); 8 PiB to 1,024 ZiB/key | Documents IG C.H Scenarios 3, 1.a, and 5 (module support required) |
 | [**AWS Encryption SDK**](https://docs.aws.amazon.com/encryption-sdk/latest/developer-guide/message-format.html) | Envelope & framed messaging | ❌ No | ❌ **No** (visible header & frame format) | ✅ **Yes** (v2 suites) | `2^32 - 1` frames; ~**16 TiB** conservative default per key | Approved algorithms available; depends on suite & module |
 | [**Google Tink Streaming**](https://developers.google.com/tink/streaming-aead/aes_gcm_hkdf_streaming) | Streaming AEAD | ✅ **Yes** | ❌ **No** (cleartext header length prefix) | ❌ **No** (AD in KDF, no commitment tag) | `2^32` segments (**4 PiB** at 1 MiB segments) | Deterministic IVs conflict with IG C.H on black-box FIPS modules |
@@ -58,7 +58,7 @@ The schemes below solve related but not identical problems, ranging from single-
 
 ## References
 
-* [WINTER v1 Specification](./Winter%20v1%20spec.md)
+* [WINTER v1 Specification](https://github.com/sdrapkin/SecurityDriven.Winter/blob/master/Winter%20v1%20spec.md)
 * [C2SP Chunked Encryption / Cobblestone](https://c2sp.org/chunked-encryption)
 * [Snowflake FLOE Specification](https://c2sp.org/FLOE)
 * [AWS Encryption SDK Message Format](https://docs.aws.amazon.com/encryption-sdk/latest/developer-guide/message-format.html)
