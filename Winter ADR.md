@@ -22,6 +22,7 @@ This document records the key cryptographic, systems, and API design decisions b
 ### Wire Format, Alignment & Random Access
 
 * [ADR-10: Indistinguishable Uniform-Random Wire Framing (No Magic Bytes, Versions, or Sentinels)](#adr-10-indistinguishable-uniform-random-wire-framing-no-magic-bytes-versions-or-sentinels)
+* [ADR-16: Header Field Ordering (`MCV || RMS` over `RMS || MCV`)](#adr-16-header-field-ordering-mcv--rms-over-rms--mcv)
 * [ADR-11: Power-of-Two Plaintext Chunks (`CL = 2^k`) and Mandatory Empty Terminal Chunks](#adr-11-power-of-two-plaintext-chunks-cl--2k-and-mandatory-empty-terminal-chunks)
 * [ADR-12: 64-Bit `CHN`, 100% Little-Endian Encoding, and 13 Bounded Profiles (3 Defaults)](#adr-12-64-bit-chn-100-little-endian-encoding-and-13-bounded-profiles-3-defaults)
 
@@ -177,6 +178,16 @@ This document records the key cryptographic, systems, and API design decisions b
   2. **No wire negotiation:** The profile label is an out-of-band constant committed cryptographically inside `MCV`, eliminating downgrade or profile-confusion attacks.
   3. **Lower overhead:** Saves 10 bytes in the header (`64` B vs. `74` B) and 4 bytes per chunk (`28` B vs. `32` B) compared to FLOE, making WINTER smaller starting at **chunk 1** on every non-exact-multiple message (`92` B vs. `106` B) and starting at **5 chunks** even on exact-multiple messages where WINTER emits a 28-byte empty terminal chunk (`232` B vs. `234` B).
 * **Trade-offs / Consequences:** Decryptors must know the profile out-of-band, and WINTER is not length-hiding (applications requiring length hiding must pad plaintext before encryption).
+
+### ADR-16: Header Field Ordering (`MCV || RMS` over `RMS || MCV`)
+
+* **Context:** Most streaming and envelope formats place random inputs before derived authenticators (`salt || tag`), matching both encryption order (sample `RMS`, then derive `DKM` and `MCV`) and decryption order (read `RMS` before deriving `DKM` to verify `MCV`). Under an ideal DRBG, `MCV || RMS` and `RMS || MCV` are equally indistinguishable from uniform random on the wire (ADR-10), making the field order look arbitrary at first glance.
+* **Decision:** Place the 32-byte PRF output `MCV` ahead of the 32-byte random message salt `RMS`, fixing the 64-byte header layout as `MCV[32] || RMS[32]`.
+* **Rationale:**
+  1. **Leading-byte whitening for range-partitioned storage:** When range-partitioned cloud stores or indexes derive object keys or shard prefixes from leading header bytes, placing the PRF output `MCV` first whitens biased or structured RNG outputs in `RMS`. Even a single varying bit in `RMS`, `AD`, or `UK` avalanches uniformly across all 32 leading bytes.
+  2. **Resistance to partition hot-spotting:** Under `RMS || MCV`, a malicious encryptor holding `UK` can choose colliding leading bytes in `RMS` in $O(1)$ work to hot-spot storage partitions. Under `MCV || RMS`, forcing a target $b$-bit prefix in a `StartDec`-verified header requires $\Theta(2^b)$ classical work per object.
+  3. **Negligible buffering cost:** Although `StartDec` must read bytes `32..63` (`RMS`) before verifying bytes `0..31` (`MCV`), the entire header is only 64 bytes—one CPU cache line and far smaller than any practical I/O read buffer.
+* **Trade-offs / Consequences:** Reverses the usual input-before-output wire convention, requiring `StartEnc` to compute `MCV` before flushing byte 0 and `StartDec` to buffer all 64 header bytes before starting `HKDF-Extract` (negligible at 64 bytes). Callers using leading header bytes as storage keys must also remember that `MCV` serves strictly as a uniform context-derived identifier/prefix over `(profile, UK, RMS, AD)`, not a content-addressing hash of the ciphertext chunks.
 
 ### ADR-11: Power-of-Two Plaintext Chunks (`CL = 2^k`) and Mandatory Empty Terminal Chunks
 
