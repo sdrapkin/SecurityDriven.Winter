@@ -24,7 +24,7 @@ Ecosystem / APIs: FIPS 203, FIPS 204, NIST SP 800-208, NIST SP 800-132,
 
 ## 1. Abstract
 
-**WINTER v1** is a random-access authenticated encryption with associated data (`raAE`) scheme designed for cloud-scale workloads with a NIST FIPS 140-3-oriented implementation profile. It encrypts arbitrarily large messages in bounded memory with lock-free parallel random access, zero-lookahead streaming decryption, 128-bit positionless context commitment (`ra-CMT`), and ciphertexts indistinguishable from uniform random bytes.
+**WINTER v1** is a random-access authenticated encryption with associated data (`raAE`) scheme designed for cloud-scale workloads with a NIST FIPS 140-3-oriented implementation profile. It encrypts arbitrarily large messages in bounded memory with lock-free parallel random access, zero-lookahead streaming decryption, 128-bit classical positionless context commitment (`ra-CMT`), and ciphertexts indistinguishable from uniform random bytes.
 
 WINTER v1 uses exactly 3 NIST-approved primitives for its hash/KDF/AEAD core (alongside a NIST SP 800-90A Rev. 1 Approved DRBG for salt and IV generation):
 1. `SHA-512` (associated data hashing and HMAC)
@@ -42,7 +42,7 @@ Conventional single-shot AES-256-GCM cannot exceed 64 GiB or stream in bounded m
 1. **FIPS 140-3-Oriented Profile:** Implementable exclusively on black-box FIPS 140-3 module APIs (software modules, Java 25+ `javax.crypto.KDF`, PKCS#11 v3.0+ HSMs) without custom modes or external IV injection. Compliance requires the target module's Security Policy and CMVP certificates to cover the invoked KDF and AES-GCM paths.
 2. **Minimal Primitive Footprint:** `SHA-512` everywhere hashing or PRF evaluation is needed.
 3. **Hyperscale Longevity:** High margins across users, keys, messages, single-message size, and global volume.
-4. **Hardware-Rate Efficiency:** Every KDF input fits in 1 SHA-512 compression block (`<= 111` B), session state is 1 cache line (`64` B `DKM`), and re-keying amortizes over 1 MiB epochs.
+4. **Hardware-Rate Efficiency:** Every KDF key avoids HMAC long-key pre-hashing (`<= 128` B), every inner and outer HMAC payload fits in 1 SHA-512 compression block (`<= 111` B inner; 4 compressions per uncached black-box FIPS call, or 2 compressions when caching 128 B of HMAC `ipad`/`opad` midstates), session state is 1 cache line (`64` B `DKM`), and re-keying amortizes over 1 MiB epochs.
 5. **Minimal Surface:** Uniform random wire framing, zero-lookahead streaming, O(1) random access, 100% little-endian integers, and atomic profile labels with no wire negotiation.
 
 ---
@@ -54,7 +54,7 @@ Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOUL
 | Symbol | Size | Description |
 | :--- | :--- | :--- |
 | `UK` | 32 B | User root key (uniform 256-bit symmetric key). |
-| `AD` | Any | Global associated data (MAY be empty). |
+| `AD` | `< 2^125` B | Global associated data (MAY be empty; bounded by SHA-512's `2^128 - 1` bit input limit). |
 | `ADH` | 64 B | `SHA-512(AD)`, pre-hashed once per message. |
 | `RMS` | 32 B | Random message salt from a FIPS Approved DRBG. |
 | `DKM` | 64 B | Derived key material (immutable per-message session state; `HashLen` PRK). |
@@ -91,14 +91,14 @@ In FIPS 140-3 environments, `EncChunk` MUST generate the 96-bit `IV` internally 
 
 Producing a full 64-byte (`HashLen`) `DKM` via `HKDF-Extract` satisfies RFC 5869 §2.3 universally; every `HKDF-Expand` requests `L = 32` bytes (`n = 1`), equaling `Left256(HMAC-SHA-512(DKM, info || 0x01))`.
 
-**CMVP Caveat:** Placing symmetric `UK` in the `HKDF-Extract` message slot follows SP 800-56C Rev. 2 rather than SP 800-133 Rev. 2 keyed-PRF usage. Although single-block `HKDF-Expand` is bit-identical to SP 800-108r1-upd1 Feedback Mode (empty IV, 8-bit counter after `FixedInputData = info`, `L` omitted), that equivalence is an algorithmic observation and does NOT permit invoking an HKDF API under an SP 800-108 CAVP certificate; deployments MUST verify their target module's Security Policy and CAVP certificates explicitly cover the invoked HKDF and AES-GCM APIs in approved mode.
+**CMVP Caveat:** Placing symmetric `UK` in the `HKDF-Extract` message slot uses the two-step extraction pattern of SP 800-56C Rev. 2 and SP 800-140D Rev. 2 (which lists RFC 5869 under Section 6.2.7 *Key Agreement Key Derivation* for SP 800-56A/B secrets, with ACVP testing HKDF only via `KDA/HKDF/SP800-56Cr2`), or structurally matches SP 800-133 Rev. 2 Section 6.3 Method 3 HMAC extraction (`n = 1, m = 0`, Vendor-Affirmed under IG `D.H` with DRBG `UK`). Because SP 800-108 remains the sole standard for general key-based derivation (SP 800-140D Section 6.2.3), reusing a pre-provisioned `UK` across messages via `HKDF-Extract` requires explicit Security Policy approval. Although single-block `HKDF-Expand` is bit-identical to SP 800-108r1-upd1 Feedback Mode (empty IV, 8-bit counter after `FixedInputData = info`, `L` omitted), that equivalence is an algorithmic observation and does NOT confer CAVP coverage; deployments MUST verify their target module's Security Policy and CAVP certificates explicitly cover the invoked `HKDF-Extract`, `HKDF-Expand`, and AES-GCM APIs in approved mode.
 
-* **OpenSSL 3 (FIPS Provider):** Fetch `HKDF` and `AES-256-GCM` with `"fips=yes"`. Use `EVP_KDF-HKDF` (`digest="SHA512"`) with `EXTRACT_ONLY` (102 B salt, 32 B key -> 64 B `DKM`) then `EXPAND_ONLY` (64 B key, `info` -> 32 B `MCV`/`CEK`). On encrypt, verify `OSSL_CIPHER_PARAM_IVLEN == 12`, pass `iv = NULL` (never `OSSL_CIPHER_PARAM_AEAD_TLS1_IV_FIXED`), check `EVP_EncryptInit_ex2` / `EVP_EncryptFinal_ex == 1`, read 12 B `OSSL_CIPHER_PARAM_IV`, 16 B `OSSL_CIPHER_PARAM_AEAD_TAG`, and `unsigned int` `OSSL_CIPHER_PARAM_AEAD_IV_GENERATED == 1`. On decrypt, pass wire `IV`, set 16 B `OSSL_CIPHER_PARAM_AEAD_TAG`, and check `EVP_DecryptFinal_ex == 1`. On 3.4+, check `OSSL_KDF_PARAM_FIPS_APPROVED_INDICATOR == 1` (for both KDF modes) and `OSSL_CIPHER_PARAM_FIPS_APPROVED_INDICATOR == 1`. Because `iv_state` does not reset on reused contexts, call `EVP_CIPHER_CTX_reset` per chunk (cache raw `CEK` in `EpochCache`) and test zero-length plaintext (`TV-01`, `TV-05`) with `iv = NULL` on the target build.
+* **OpenSSL 3 (FIPS Provider):** Fetch `HKDF` and `AES-256-GCM` with `"fips=yes"`. Use `EVP_KDF-HKDF` (`digest="SHA512"`) with `EXTRACT_ONLY` (102 B salt, 32 B key -> 64 B `DKM`) then `EXPAND_ONLY` (64 B key, `info` -> 32 B `MCV`/`CEK`). On encrypt, verify `OSSL_CIPHER_PARAM_IVLEN == 12`, pass `iv = NULL` (never `OSSL_CIPHER_PARAM_AEAD_TLS1_IV_FIXED`), check `EVP_EncryptInit_ex2` / `EVP_EncryptFinal_ex == 1`, read 12 B generated IV via `EVP_CIPHER_CTX_get_original_iv()` (or `OSSL_CIPHER_PARAM_IV`), 16 B `OSSL_CIPHER_PARAM_AEAD_TAG`, and `unsigned int` `OSSL_CIPHER_PARAM_AEAD_IV_GENERATED == 1`. On decrypt, pass wire `IV`, set 16 B `OSSL_CIPHER_PARAM_AEAD_TAG`, and check `EVP_DecryptFinal_ex == 1`. On 3.4+, check `OSSL_KDF_PARAM_FIPS_APPROVED_INDICATOR == 1` (for both KDF modes) and `OSSL_CIPHER_PARAM_FIPS_APPROVED_INDICATOR == 1`. Because `iv_state` does not reset on reused contexts, call `EVP_CIPHER_CTX_reset` per chunk (cache raw `CEK` in `EpochCache`) and test zero-length plaintext (`TV-01`, `TV-05`) with `iv = NULL` on the target build.
 * **Go 1.24+ (`GOFIPS140`):** Use `hkdf.Extract(sha512.New, uk, salt)` (note: `uk` first), `hkdf.Expand(sha512.New, dkm, string(info), 32)`, and `cipher.NewGCMWithRandomNonce(block)` (checking all `error` returns), passing `nonce = nil` to `Seal`/`Open` (`Overhead() == 28`, `NonceSize() == 0`). **Overlap trap:** In single-buffer `Open`, `dst = buf[:0]` panics when `len > 12`; use `dst = buf[12:12]` or a separate buffer, and verify single-buffer `Seal` overlap on the target Go build.
 * **Rust (`aws-lc-rs`, `fips`):** `Salt::new(HKDF_SHA512, &salt).extract(uk)` (or `Prk::new_less_safe(HKDF_SHA512, &dkm_bytes)` in workers; zeroize `dkm_bytes` after import and on `MCV` mismatch). Expand via `dkm.expand(&[b"WM"], KeyType32)?.fill(&mut mcv)?` and `dkm.expand(&[b"WE", &epoch_id.to_le_bytes()], &AES_256_GCM)?.fill(&mut cek)?`. Encrypt with `RandomizedNonceKey::new(&AES_256_GCM, &cek)` (zeroize `cek`) + `seal_in_place_separate_tag`, copying `nonce.as_ref()` and `tag.as_ref()`. Decrypt with `Nonce::try_assume_unique_for_key(&buf[..12])?` + `open_in_place`.
-* **Windows CNG / .NET:** In .NET, use `HKDF.Extract(HashAlgorithmName.SHA512, uk, salt, dkm)`, `HKDF.Expand`, and `new AesGcm(cek, 16)` (.NET 8+). In CNG (`BCRYPT_HKDF_ALGORITHM`, Win 10 1709+), set `BCRYPT_HKDF_HASH_ALGORITHM = BCRYPT_SHA512_ALGORITHM` **before** `BCRYPT_HKDF_SALT_AND_FINALIZE`, then call `BCryptKeyDerivation` with `KDF_HKDF_INFO` (`"WM"` / `"WE" || EpochID`). Because `BCRYPT_HKDF_SALT_AND_FINALIZE` keeps `DKM` opaque, remote workers must re-run `StartDec` or import external `DKM` via `BCRYPT_HKDF_PRK_AND_FINALIZE`. Because `BCryptEncrypt` / `AesGcm` take a caller-supplied random nonce, FIPS compliance depends on the target Windows/.NET Security Policy.
+* **Windows CNG / .NET:** In .NET, use `HKDF.Extract(HashAlgorithmName.SHA512, uk, salt, dkm)`, `HKDF.Expand`, and `new AesGcm(cek, 16)` (.NET 8+). In CNG (`BCRYPT_HKDF_ALGORITHM`, Win 10 1709+), set `BCRYPT_HKDF_HASH_ALGORITHM = BCRYPT_SHA512_ALGORITHM` **before** `BCRYPT_HKDF_SALT_AND_FINALIZE`, then call `BCryptKeyDerivation` with `KDF_HKDF_INFO` (`"WM"` / `"WE" || EpochID`). Because `BCRYPT_HKDF_SALT_AND_FINALIZE` keeps `DKM` opaque, remote workers must re-run `StartDec` or import external `DKM` via `BCRYPT_HKDF_PRK_AND_FINALIZE`. Because `BCryptEncrypt` and `AesGcm` accept a caller-supplied nonce, they fall **outside** IG Section C.H Scenario 2; FIPS compliance requires a module-approved IV arrangement under the target Windows/.NET Security Policy.
 * **Java 25+ (`javax.crypto.KDF`, JEP 510):** `KDF.getInstance("HKDF-SHA512")` with `extractOnly()` and `deriveKey("HmacSHA512", ...)` (or `"Generic"`) -> 64 B `dkmKey`, then `expandOnly(dkmKey, info, 32)` (`deriveData` for `MCV`, `deriveKey("AES", ...)` for `CEK`). When omitting `GCMParameterSpec` on encrypt, verify 12 B IV / 128-bit tag via `cipher.getParameters()` and re-call `cipher.init` per chunk. On `SunPKCS11`, omitting `GCMParameterSpec` does NOT guarantee token-internal IV generation unless the provider maps to PKCS#11 v3.0 `CKG_GENERATE_RANDOM`. `KDF` and `Cipher` are not thread-safe.
-* **PKCS#11 v3.0+ HSMs:** Set `prfHashMechanism = CKM_SHA512` (not `CKM_SHA512_HMAC`), `hSaltKey = CK_INVALID_HANDLE`, and verify `hUK` key-type / `CKA_ALLOWED_MECHANISMS`. Existing `CKK_AES` HSM keys generally cannot be reused directly as `hUK` for `CKM_HKDF_DERIVE`; provision `hUK` as `CKK_HKDF` or `CKK_GENERIC_SECRET`.
+* **PKCS#11 v3.0+ HSMs:** Requires the PKCS#11 v3.0 message-based encryption API (`C_MessageEncryptInit`, not `C_EncryptInit`) and an Approved DRBG inside the HSM boundary. Set `prfHashMechanism = CKM_SHA512` (not `CKM_SHA512_HMAC`), `hSaltKey = CK_INVALID_HANDLE`, and verify `hUK` key-type / `CKA_ALLOWED_MECHANISMS`. Existing `CKK_AES` HSM keys generally cannot be reused directly as `hUK` for `CKM_HKDF_DERIVE`; provision `hUK` as `CKK_HKDF` or `CKK_GENERIC_SECRET`.
   * *Extract `hDKM`:* `C_DeriveKey(CKM_HKDF_DERIVE)` (`bExtract=TRUE, bExpand=FALSE, ulSaltType=CKF_HKDF_SALT_DATA, pSalt=salt, ulSaltLen=102, pInfo=NULL, ulInfoLen=0`; `CKA_KEY_TYPE=CKK_HKDF` or `CKK_GENERIC_SECRET`, `CKA_VALUE_LEN=64, CKA_TOKEN=FALSE, CKA_DERIVE=TRUE, CKA_SENSITIVE=TRUE, CKA_EXTRACTABLE=FALSE`). Session-scoped `hDKM` cannot be exported to remote workers.
   * *Expand `MCV` / `hCEK`:* Both use `bExtract=FALSE, bExpand=TRUE, ulSaltType=CKF_HKDF_SALT_NULL, pSalt=NULL, ulSaltLen=0`. For `MCV`: `CKM_HKDF_DATA` (`CKO_DATA`, 32 B, `pInfo="WM"`, `ulInfoLen=2`) -> read `CKA_VALUE` and `C_DestroyObject`. For `hCEK`: `CKM_HKDF_DERIVE` (`CKK_AES`, 32 B, `pInfo="WE"||encode_le64(EpochID)`, `ulInfoLen=10`; `CKA_TOKEN=FALSE, CKA_ENCRYPT=TRUE` or `CKA_DECRYPT=TRUE, CKA_SENSITIVE=TRUE, CKA_EXTRACTABLE=FALSE`).
   * *AEAD & Cleanup:* `C_MessageEncryptInit` + `C_EncryptMessage` with `CK_GCM_MESSAGE_PARAMS` (`ulParameterLen=sizeof(...)`, `ivGenerator=CKG_GENERATE_RANDOM`, `ulIvFixedBits=0, ulIvLen=12, ulTagBits=128`) and `pAssociatedData=chunk_ad` (`ulAssociatedDataLen=9`); writes `CTX` only and returns `IV`/`TAG` in `pIv`/`pTag`. Decrypt with `C_MessageDecryptInit` + `CKG_NO_GENERATE`, wiping output on `CKR_AEAD_DECRYPT_FAILED`. Call `C_Message*Final` on rotation, close, **and error paths**; `C_DestroyObject` on `hCEK` eviction/close and `hDKM` mismatch/close. Test `ulPlaintextLen = 0` (`TV-01`, `TV-05`) and buffer aliasing on target firmware.
@@ -108,11 +108,15 @@ Producing a full 64-byte (`HashLen`) `DKM` via `HKDF-Extract` satisfies RFC 5869
 ### 4.3 Post-Quantum Security and NSA CNSA 2.0 Alignment
 
 AES-256 (FIPS 197) and SHA-512 (FIPS 180-4) are approved in NSA CNSA 2.0 (CNSSP 15) for all classification levels. Full CNSA 2.0 system compliance additionally requires:
-1. Establishing/wrapping `UK` via ML-KEM-1024 (FIPS 203, optionally bound via SP 800-56C Rev. 2 / HMAC-SHA-512) or pre-shared 256-bit keys.
+1. Establishing/wrapping `UK` via ML-KEM-1024 (FIPS 203, paired with an approved KDF such as SP 800-56C Rev. 2 / HMAC-SHA-512 or symmetric key-wrap) or pre-shared 256-bit keys.
 2. Instantiating the SP 800-90A Rev. 1 DRBG with CNSA 2.0 primitives (`CTR_DRBG` AES-256 or `Hash_DRBG`/`HMAC_DRBG` SHA-384/512).
 3. Using CNSA 2.0 signatures where applicable (ML-DSA-87 per FIPS 204; LMS/XMSS per NIST SP 800-208).
 
-Post-quantum margins: 128-bit Grover key-search on `UK`/`CEK`; 128-bit Grover/Q2 forgery on `MCV` (classical online forgery remains `2^256`); 256-bit Grover preimage on `DKM`/`ADH`; ~171-bit (`512/3`) BHT collision on `ADH`; and ~85-bit memory-unbounded BHT collision on `MCV` (`ra-CMT`, substantially harder under memory-constrained models).
+**Q1 Post-Quantum Margins:** Under the standard Q1 post-quantum model (classical online oracle access paired with offline quantum computation; note that full Q2 quantum-superposition oracle queries break AES-GCM itself via period-finding attacks), online forgery resistance remains `2^256` on `MCV` and `2^128 / (CL / 16 + 2)` per query on GHASH. Offline quantum adversaries face:
+* 128-bit single-target Grover key-search security on `UK` and `CEK`, degrading under multi-target Grover search across `M` keys to `128 - 0.5 * log2(M)` bits (`~96` bits at `M = 2^64` and `~90.5` bits at `M = 2^75`).
+* Up to 256-bit Grover preimage resistance on high-entropy `ADH` (whereas recovering 256-bit `UK` from a leaked `DKM` remains 128-bit Grover security).
+* `~171`-bit (`512/3`) BHT collision resistance on `ADH`.
+* `~85`-bit memory-unbounded BHT collision resistance on `MCV` for adversarially chosen `ra-CMT` collisions (substantially harder under realistic memory-constrained models; finding a second opening for a fixed honest header still requires `2^128` Grover queries).
 
 ---
 
@@ -122,23 +126,23 @@ WINTER v1 defines 13 profiles for integer `k in [12, 24]`: `CL = 2^k` B, `r = ma
 
 ### 5.1 Complete Profile Table
 
-Encryption-volume budget `Q` is a global deployment-level assumption solving `Adv_block + Adv_IV <= 2^-32` (Section 8.2, full chunks, write-once-per-`CHN`). Steady-state overhead is `28 / CL` (excluding the 64 B header and any empty final chunk):
+Encryption-volume budgets `Q` are global deployment-level assumptions solving `Adv_block + Adv_IV <= 2^-32` and `<= 2^-48` (Section 8.2, full chunks, write-once-per-`CHN`). Steady-state overhead is `28 / CL` (excluding the 64 B header and any empty final chunk):
 
-| `k` | Profile Label | Chunk Length (`CL`) | Shift `r` | Chunks / Key (`2^r`) | Epoch Size | Overhead (`28/CL`) | Volume Budget `Q` (`<= 2^-32`) |
-| :-: | :--- | :--- | :-: | :-: | :--- | :-: | :--- |
-| `12` | **`W1-B12`** (Rec.) | 4 KiB (`4,096` B) | `8` | 256 | 1 MiB | 0.68% | **514 EiB** |
-| `13` | `W1-B13` | 8 KiB (`8,192` B) | `7` | 128 | 1 MiB | 0.34% | 2.02 ZiB |
-| `14` | `W1-B14` | 16 KiB (`16,384` B) | `6` | 64 | 1 MiB | 0.17% | 8.12 ZiB |
-| `15` | `W1-B15` | 32 KiB (`32,768` B) | `5` | 32 | 1 MiB | 0.085% | 33.0 ZiB |
-| `16` | **`W1-B16`** (Rec.) | 64 KiB (`65,536` B) | `4` | 16 | 1 MiB | 0.043% | **136 ZiB** |
-| `17` | `W1-B17` | 128 KiB (`131,072` B) | `3` | 8 | 1 MiB | 0.021% | 575 ZiB |
-| `18` | `W1-B18` | 256 KiB (`262,144` B) | `2` | 4 | 1 MiB | 0.011% | 2.46 YiB |
-| `19` | `W1-B19` | 512 KiB (`524,288` B) | `1` | 2 | 1 MiB | 0.0053% | 10.7 YiB |
-| `20` | **`W1-B20`** (Rec.) | 1 MiB (`1,048,576` B) | `0` | 1 | 1 MiB | 0.0027% | **32.0 YiB** |
-| `21` | `W1-B21` | 2 MiB (`2,097,152` B) | `0` | 1 | 2 MiB | 0.0013% | 16.0 YiB |
-| `22` | `W1-B22` | 4 MiB (`4,194,304` B) | `0` | 1 | 4 MiB | 0.00067% | 8.00 YiB |
-| `23` | `W1-B23` | 8 MiB (`8,388,608` B) | `0` | 1 | 8 MiB | 0.00033% | 4.00 YiB |
-| `24` | `W1-B24` | 16 MiB (`16,777,216` B) | `0` | 1 | 16 MiB | 0.00017% | 2.00 YiB |
+| `k` | Profile Label | Chunk Length (`CL`) | Shift `r` | Chunks / Key (`2^r`) | Epoch Size | Overhead (`28/CL`) | Volume Budget `Q` (`<= 2^-32`) | Volume Budget `Q` (`<= 2^-48`) |
+| :-: | :--- | :--- | :-: | :-: | :--- | :-: | :--- | :--- |
+| `12` | **`W1-B12`** (Rec.) | 4 KiB (`4,096` B) | `8` | 256 | 1 MiB | 0.68% | **514 EiB** | **8.03 PiB** |
+| `13` | `W1-B13` | 8 KiB (`8,192` B) | `7` | 128 | 1 MiB | 0.34% | 2.02 ZiB | 32.2 PiB |
+| `14` | `W1-B14` | 16 KiB (`16,384` B) | `6` | 64 | 1 MiB | 0.17% | 8.12 ZiB | 130 PiB |
+| `15` | `W1-B15` | 32 KiB (`32,768` B) | `5` | 32 | 1 MiB | 0.085% | 33.0 ZiB | 528 PiB |
+| `16` | **`W1-B16`** (Rec.) | 64 KiB (`65,536` B) | `4` | 16 | 1 MiB | 0.043% | **136 ZiB** | **2.12 EiB** |
+| `17` | `W1-B17` | 128 KiB (`131,072` B) | `3` | 8 | 1 MiB | 0.021% | 575 ZiB | 8.98 EiB |
+| `18` | `W1-B18` | 256 KiB (`262,144` B) | `2` | 4 | 1 MiB | 0.011% | 2.46 YiB | 39.4 EiB |
+| `19` | `W1-B19` | 512 KiB (`524,288` B) | `1` | 2 | 1 MiB | 0.0053% | 10.7 YiB | 171 EiB |
+| `20` | **`W1-B20`** (Rec.) | 1 MiB (`1,048,576` B) | `0` | 1 | 1 MiB | 0.0027% | **32.0 YiB** | **512 EiB** |
+| `21` | `W1-B21` | 2 MiB (`2,097,152` B) | `0` | 1 | 2 MiB | 0.0013% | 16.0 YiB | 256 EiB |
+| `22` | `W1-B22` | 4 MiB (`4,194,304` B) | `0` | 1 | 4 MiB | 0.00067% | 8.00 YiB | 128 EiB |
+| `23` | `W1-B23` | 8 MiB (`8,388,608` B) | `0` | 1 | 8 MiB | 0.00033% | 4.00 YiB | 64.0 EiB |
+| `24` | `W1-B24` | 16 MiB (`16,777,216` B) | `0` | 1 | 16 MiB | 0.00017% | 2.00 YiB | 32.0 EiB |
 
 ### 5.2 Profile Selection Guidance
 
@@ -163,6 +167,8 @@ Ciphertexts have no cleartext magic bytes, version fields, or length prefixes; e
 ^        ^        ^                         ^
 Byte 0   Byte 32  Byte 64                   Byte 64 + (N-1)*(CL+28)
 ```
+
+Placing the PRF output `MCV` ahead of `RMS` is intentional: when range-partitioned cloud stores or indexes derive object keys or shard prefixes from leading header bytes, `MCV || RMS` whitens biased or structured RNG outputs in `RMS` (avalanching even a single varying bit in `RMS`, `AD`, or `UK` across all 32 leading bytes) and prevents a malicious encryptor holding `UK` from choosing colliding prefixes in `O(1)` work to hot-spot partitions. Forcing a target `b`-bit prefix in a `StartDec`-verified header requires `Theta(2^b)` classical work per object (note that `MCV` serves as a uniform identifier/prefix rather than a content-addressing hash of the chunks).
 
 ### 6.1 Canonical Framing Rules
 
@@ -197,7 +203,7 @@ Fixed-width languages MUST reject negative `L`, verify `0 <= i < N` before `64 +
 
 ### 7.1 `HKDF` Single-Block Byte Layouts
 
-Every HMAC key is `<= 128` B (no key pre-hashing) and every inner message is `<= 111` B (1 SHA-512 compression block after `ipad`):
+Every HMAC key is `<= 128` B (no long-key pre-hashing), every inner message is `<= 111` B (1 SHA-512 compression block after `ipad`), and the 64-byte inner digest similarly fits in 1 compression block after `opad`. Each uncached HMAC-SHA-512 call therefore executes 4 SHA-512 compressions (typical of black-box FIPS/HSM one-shot `HKDF-Expand` APIs with 64-byte `DKM` state), dropping to 2 compressions per `DeriveEpochKey` call in software implementations that cache `DKM`'s 128-byte `ipad`/`opad` midstates:
 
 | Field | `DKM` (`StartEnc`/`StartDec`) | `MCV` (`StartEnc`/`StartDec`) | `CEK` (`DeriveEpochKey`) |
 | :--- | :--- | :--- | :--- |
@@ -221,28 +227,35 @@ Applications packing multiple fields into `AD` SHOULD use canonical encoding (e.
 
 ### 7.3 `StartEnc`, `StartDec`, and `DeriveEpochKey`
 
+Production APIs SHOULD encapsulate `(profile, DKM)` in a typed session handle so callers cannot accidentally mismatch `profile` or `r` across `DeriveEpochKey`, `EncChunk`, and `DecChunk`.
+
 ```text
 function StartEnc(profile_label, UK, AD):
     if profile_label not in {"W1-B12" .. "W1-B24"}: return ERROR
-    if |UK| != 32: return ERROR
+    if |UK| != 32 or |AD| >= 2^125: return ERROR
 
     RMS  = FIPS_DRBG(32)
+    if RMS == ERROR: return ERROR
     ADH  = ComputeADH(AD)
     salt = ASCII(profile_label) || RMS || ADH                        // 102 B
     DKM  = HKDF_Extract_SHA512(salt = salt, ikm = UK)                // 64 B
+    if DKM == ERROR: return ERROR
     MCV  = HKDF_Expand_SHA512(prk = DKM, info = ASCII("WM"), L = 32) // 32 B
+    if MCV == ERROR:
+        Zeroize(DKM); return ERROR
     return (MCV || RMS, DKM)
 
 
 function StartDec(profile_label, UK, AD, Header):
     if profile_label not in {"W1-B12" .. "W1-B24"}: return ERROR
-    if |UK| != 32 or |Header| != 64: return ERROR
+    if |UK| != 32 or |AD| >= 2^125 or |Header| != 64: return ERROR
 
     hdr_MCV = Header[0..31]; RMS = Header[32..63]
     salt    = ASCII(profile_label) || RMS || ComputeADH(AD)          // 102 B
     DKM     = HKDF_Extract_SHA512(salt = salt, ikm = UK)             // 64 B
+    if DKM == ERROR: return ERROR
     exp_MCV = HKDF_Expand_SHA512(prk = DKM, info = ASCII("WM"), L = 32)
-    if not ConstantTimeEqual(hdr_MCV, exp_MCV):
+    if exp_MCV == ERROR or not ConstantTimeEqual(hdr_MCV, exp_MCV):
         Zeroize(DKM); return ERROR
     return DKM
 
@@ -410,43 +423,46 @@ function StreamDecryptAll(profile, UK, AD, in_stream, out_stream):
 ### 8.1 Formal Security Targets
 
 1. **Multi-User Random-Access Real-or-Random (`ra-ROR`):** An adaptive adversary queries `StartEnc`, `StartDec`, `EncChunk`, and `DecChunk` across users `i` (uniform `UK_i`) and messages `j`. Both worlds enforce canonical profile/`LCF`/`CHN`/length rules; `StartEnc` and `StartDec` return opaque handles (never raw `DKM`). Duplicate `(i, j, CHN)` encryption queries and verbatim forwarding of genuine `EncChunk` outputs to `DecChunk` under matching `(user, profile, AD, Header, CHN, LCF)` are forbidden; calling `StartDec` on genuine `(user, profile, AD, Header)` is permitted so the adversary can submit tampered chunks to `DecChunk`. Ideal-world `StartEnc` returns a random 64 B `Header` + handle, `EncChunk` returns `|PTX| + 28` random bytes, `StartDec` accepts only genuine headers, and `DecChunk` rejects all non-trivial queries. Whole-message completeness (truncation/extension resistance) follows from combining `ra-ROR` with Section 6's framing rules.
-2. **Positionless Context Commitment (`ra-CMT`):** No bounded adversary can find `MCV || RMS` and `(profile_1, UK_1, AD_1) != (profile_2, UK_2, AD_2)` both passing `StartDec`. Because the adversary chooses `UK` and `salt`, `ra-CMT` relies on collision resistance of truncated HMAC-SHA-512 / SHA-512 under adversary-chosen keys. Since `|salt| = 102 < 128` B, `|UK| = 32` B, and `|DKM| = 64 < 128` B (no HMAC long-key pre-hashing), breaking `ra-CMT` reduces to a 256-bit collision on `MCV` (`2^128` work) or 512-bit collision on `DKM`/`ADH` (`2^256` work).
+2. **Positionless Context Commitment (`ra-CMT`):** No bounded adversary can find `MCV || RMS` and `(profile_1, UK_1, AD_1) != (profile_2, UK_2, AD_2)` both passing `StartDec`. Because the adversary chooses `UK` and `salt`, `ra-CMT` relies on collision resistance of truncated HMAC-SHA-512 / SHA-512 under adversary-chosen keys. Since `|salt| = 102 < 128` B, `|UK| = 32` B, and `|DKM| = 64 < 128` B (no HMAC long-key pre-hashing), breaking `ra-CMT` reduces to a 256-bit collision on `MCV` (`2^128` classical work) or 512-bit collision on `DKM`/`ADH` (`2^256` classical work).
 
 ### 8.2 Concrete Multi-User Security Bound
 
-Consider a global adversary making `p` ideal-cipher AES-256 queries, `q_se` `StartEnc` calls, `q_sd` `StartDec` calls, `q_e` chunk encryptions totaling `Q` bytes across `E` epochs (epoch `e` encrypting `m_e <= 2^r` chunks with `sigma_e` AES-256 calls; even empty messages instantiate a `CEK` with `sigma_e = 2`), and `q_d` forged `DecChunk` attempts (`<= q_{d,key}` per `CEK`, `u_cek <= E + q_d <= q_e + q_d` distinct `CEK`s). Modeling `RMS` and `IV` as uniform DRBG outputs, a full epoch uses `sigma = (2^r * CL + 16 * 2^r + 16) / 16` AES blocks (`<= 2^20 + 2`), and with `q_{d,key} <= 2^20` the PRP-switching factor `(1 - (sigma_e + q_{d,key})/2^128)^-1 <= 1 + 2^-106` is negligible:
+Consider a global adversary making `p` ideal-cipher AES-256 queries, `q_se` `StartEnc` calls, `q_sd` `StartDec` calls on non-genuine headers, `q_e` write-once chunk encryptions totaling `Q` bytes across `E` encrypted epochs (epoch `e` encrypting `m_e <= 2^r` chunks with `sigma_e` AES-256 block calls; even empty messages instantiate a `CEK` with `sigma_e = 2`), and `q_d` non-trivial `DecChunk` attempts (with **no per-key decryption-query cap**), with `u_cek <= E + q_d <= q_e + q_d` distinct `CEK`s. Modeling `RMS` and `IV` as uniform DRBG outputs, a full epoch uses `sigma = (2^r * CL + 16 * 2^r + 16) / 16` AES blocks (`<= 2^20 + 2`):
 
 ```text
 Adv_WINTER^(ra-ror) <= Adv_HMAC512^(mu-dual-prf)
                      + Adv_HMAC512^(mu-prf)
                      + Adv_SHA512^(coll)
                      + (q_se^2) / 2^257                           [RMS salt collision]
-                     + (u_cek * p + u_cek * (u_cek - 1)) / 2^255  [AES-256 multi-user key]
+                     + (u_cek * p) / 2^256                        [AES-256 multi-user key search]
+                     + u_cek * (u_cek - 1) / 2^257                [CEK collision]
                      + q_sd / 2^256                               [MCV header forgery]
                      + sum_{e=1..E} sigma_e * (sigma_e - 1) / 2^129 [AES-GCM blocks]
-                     + (2 * sigma * q_d + q_d * q_{d,key}) / 2^129  [DecChunk blocks]
                      + sum_{e=1..E} m_e * (m_e - 1) / 2^97        [96-bit random IV collision]
-                     + q_d * (CL / 16 + 2) / 2^127                [GHASH forgery]
+                     + q_d / (2^128 - sigma)                      [PRP-direct fresh-IV forgery]
+                     + q_d * (CL / 16 + 2) / 2^128                [GHASH forgery]
 ```
 
-*(Here `Adv_IV <= q_e * (2^r - 1) / 2^97` (`0` at `r = 0`), reducing under full chunks `Q = q_e * CL` to `Q * (2^r - 1) / (CL * 2^97)`; `Adv_block` reduces to `<= Q * (2^r * CL + 16 * 2^r + 16)^2 / (CL * 2^(r + 137)) approx Q * 2^r * CL / 2^137`. `Adv_HMAC512^(mu-dual-prf)` follows Bellare 2006, Krawczyk 2010, and Bellare-Lysyanskaya 2015. Because Section 9 forbids releasing unauthenticated plaintext, failed `DecChunk` calls expose only 1 tag-mask block `E_CEK(J_0)`. The `DecChunk` block term above is a conservative PRF-switching bound; standard PRP-direct GCM forgery analyses (Iwata-Ohashi-Minematsu 2012, Bellare-Tackmann 2016) avoid the quadratic `q_d * q_{d,key}` penalty and only adjust the forgery denominator to `2^128 - sigma - q_{d,key}`. `DKM` collisions (`q_se^2 / 2^513`) are negligible.)*
+*(Here `Adv_IV <= q_e * (2^r - 1) / 2^97` (`0` at `r = 0`), reducing under full chunks `Q = q_e * CL` to `Q * (2^r - 1) / (CL * 2^97)`; `Adv_block` reduces to `<= Q * (2^r * CL + 16 * 2^r + 16)^2 / (CL * 2^(r + 137)) approx Q * 2^r * CL / 2^137`. `Adv_HMAC512^(mu-dual-prf)` follows Bellare 2006, Krawczyk 2010, Backendal et al. 2023, and Bellare-Lysyanskaya 2024; Backendal et al. 2023 directly covers fixed-length secret-message / injective-salt dual-PRF conditions satisfied by WINTER's 32 B `UK` and 102 B `salt`. Separating fresh-IV decryption forgeries directly on the random permutation `pi_e` from encryption-only PRP/PRF switching and reused-IV GHASH forgeries—following Iwata-Ohashi-Minematsu 2012 and Bellare-Tackmann 2016—eliminates any per-key decryption-query cap and avoids quadratic `q_d` penalties. `DKM` collisions (`q_se^2 / 2^513`) are absorbed inside the `HKDF-Expand` multi-user PRF hop.)*
 
-**Non-Volume Operating Ceilings:** Section 5.1 solves `Adv_block + Adv_IV <= 2^-32` as a global deployment-level budget across all users (no single stateless library can enforce `Q`). Under global ceilings `q_sd <= 2^128`, `q_d <= 2^58`, `q_{d,key} <= 2^20`, `p <= 2^128`, and `u_cek <= 2^75` (bounding completed messages `q_se <= 2^75`), all strictly non-volume ideal-cipher/information-theoretic terms (`GHASH + DecChunk_blocks <= 2^-48.19` at `W1-B24`, `u_cek * p / 2^255 <= 2^-52`, `RMS`, `MCV`) sum to `< 2^-48` regardless of message length (so operating at the `<= 2^-48` volume budget in Section 8.4 totals `< 2^-47`). The computational terms `Adv_HMAC512^(mu-dual-prf)`, `Adv_HMAC512^(mu-prf)`, and `Adv_SHA512^(coll)` are likewise negligible under standard SHA-512 / HMAC-SHA-512 assumptions for `U <= 2^64` keys and `<= 2^128` offline evaluations.
+**Non-Volume Operating Ceilings:** Section 5.1 solves `Adv_block + Adv_IV <= 2^-32` and `<= 2^-48` as global deployment-level budgets across all users (no single stateless library can enforce `Q`). Under global ceilings `q_sd <= 2^128`, `q_d <= 2^58`, `p <= 2^128`, `q_se <= 2^75`, and `u_cek <= 2^75` (with `q_se <= u_cek` automatically for completed messages), even at the worst-case profile `W1-B24` (`CL = 16 MiB`, `sigma = 2^20 + 2`): `DecChunk` forgery `q_d / (2^128 - sigma) + q_d * (CL / 16 + 2) / 2^128 approx 2^-50.00`, multi-user AES-256 key search `u_cek * p / 2^256 + u_cek * (u_cek - 1) / 2^257 approx 2^-53 < 2^-52`, and `RMS` (`2^-107`) / `MCV` (`2^-128`) are negligible. All strictly non-volume ideal-cipher/information-theoretic terms sum to `2^-49.83 < 2^-48` regardless of message length or decryption-query distribution across keys, so operating at the `<= 2^-48` volume budget in Section 8.4 keeps total ideal-cipher/information-theoretic `ra-ROR` advantage `< 2^-47.6`. The computational terms `Adv_HMAC512^(mu-dual-prf)`, `Adv_HMAC512^(mu-prf)`, and `Adv_SHA512^(coll)` are likewise negligible under standard SHA-512 / HMAC-SHA-512 assumptions for `U <= 2^64` keys and `<= 2^128` offline evaluations.
+
+**Partial-Epoch, Exact-Multiple, and Unrestricted `EncChunk` Workloads:** Under well-formed messages (at most one `LCF = 0x01` terminal chunk per session, full `CL`-byte non-last chunks), a worst-case workload consisting solely of exact-multiple messages of size `(m - 1) * CL` for `k < 20` (appending a 0-byte terminal chunk so an `m`-chunk epoch carries `(m - 1) * CL` plaintext bytes) increases per-byte wearout relative to Section 5.1 by at most `1.004x` (`W1-B12`), `1.066x` (`W1-B16`), and `1.50x` (`W1-B19`, reducing its `<= 2^-32` budget from `10.7 YiB` to `7.11 YiB`), with negligible amplification (`< 1 + 1.5e-5`) for all single-use-key profiles (`k >= 20`). Short single-chunk messages (`1 <= |M| << CL`, `Adv_IV = 0`) incur far lower per-byte wearout than full epochs and are jointly governed by the `u_cek <= 2^75` key-count ceiling. For unrestricted `EncChunk` workloads emitting arbitrary numbers of short `LCF = 0x01` chunks per session, each profile's Section 5.1 byte budget `Q` applies unconditionally as a total chunk-count budget `q_e <= Q / CL`.
 
 ### 8.3 The 1 MiB Crossover
 
-For `r >= 1`, `Adv_block / Adv_IV approx (CL / 1 MiB)^2` (at `k = 19, r = 1`, `2^r - 1 = 1` makes `Adv_IV` `2x` `Adv_block` rather than `4x`). Below 1 MiB (`k < 20`), `Adv_IV` dominates and drops `4x` per doubling of `CL` at flat 1 MiB re-keying cost. At 1 MiB (`W1-B20`, `r = 0`), `Adv_IV = 0` and `Adv_block approx Q / 2^117`, achieving the global optimum (`approx 32.0 YiB` at `<= 2^-32`, `approx 512 EiB` at `<= 2^-48`). Above 1 MiB (`k > 20`), `Adv_block` grows linearly with `CL` (`2.00 YiB` at `W1-B24`).
+For any multi-chunk epoch (`m = 2^r >= 2`, i.e., `r >= 1`), `Adv_block / Adv_IV = (m / (m - 1)) * (CL / 1 MiB)^2 * (1 + O(16 / CL))` (with `< 1%` relative error for all `CL >= 4 KiB` and exact asymptotic crossover `2^20 - 16` B as `m -> infinity`; at `k = 19, r = 1, m = 2`, `m / (m - 1) = 2` makes `Adv_IV approx 2 * Adv_block` rather than `4 * Adv_block`). Among power-of-two chunks with `m >= 2`, every `CL <= 512 KiB` is strictly IV-dominated (dropping `4x` per doubling of `CL` at flat 1 MiB re-keying cost) and every `CL >= 1 MiB` is strictly block-dominated. At 1 MiB (`W1-B20`, `r = 0`), `Adv_IV = 0` and `Adv_block approx Q / 2^117`, achieving the global optimum (`approx 32.0 YiB` at `<= 2^-32`, `approx 512 EiB` at `<= 2^-48`). Above 1 MiB (`k > 20`), `Adv_block` grows linearly with `CL` (`2.00 YiB` at `W1-B24`).
 
 ### 8.4 Hyperscale Capacity Summary (All 5 Axes)
 
 | Scaling Axis | Governing Term | WINTER v1 Capacity |
 | :--- | :--- | :--- |
-| **Users and Keys (`U`)** | `256`-bit `UK`/`CEK`, `512`-bit `DKM` | No practical limit (key-collision `Adv < 2^-128`; multi-user key-search `Adv <= 2^-63` at `2^64` keys and `p = 2^128`). |
+| **Users and Keys (`U`)** | `256`-bit `UK`/`CEK`, `512`-bit `DKM` | No practical limit (at `2^64` epoch keys and `p = 2^128`, key-collision `< 2^-129` and multi-user `CEK` search `~2^-64`; heuristically `U * p_H / 2^256 = 2^-64` for `p_H = 2^128` offline `HKDF-Extract` evaluations across `U = 2^64` users). |
 | **Global Messages (`q_se`)** | `256`-bit `RMS`, `u_cek` ceiling & `Adv_block` | **`2^96` global messages** at `< 2^-64` (`2^112` at `< 2^-32`) for `RMS` collision in isolation; **`<= 2^94`** (`< 2^-32` key/salt ceiling for empty messages; non-empty messages are jointly bounded by `Adv_block` and `Q`) and **`<= 2^75`** (`< 2^-48` non-volume budget) at `p = 2^128`. |
-| **Structural Single-Message Limit** | `64`-bit `CHN` (`2^64` chunks) | **64 ZiB** (`W1-B12`), **1.00 YiB** (`W1-B16`), **16.0 YiB** (`W1-B20`). *(Framing limit; usable size is bounded by the deployment-level global volume budget `Q`, which is smaller than `2^64 * CL` for every profile at `<= 2^-48`, and for all profiles except `W1-B19` and `W1-B20` at `<= 2^-32`.)* |
+| **Structural Single-Message Limit** | `64`-bit `CHN` (`2^64` chunks) | **64 ZiB** (`W1-B12`), **1.00 YiB** (`W1-B16`), **16.0 YiB** (`W1-B20`). *(Framing limit; usable size is bounded by the deployment-level global volume budget `Q`, which is smaller than `2^64 * CL - 1` for every profile at `<= 2^-48`, and for all profiles except `W1-B19` and `W1-B20` at `<= 2^-32`.)* |
 | **Encryption-Volume Budget `Q` (`<= 2^-32`)** | `Adv_IV + Adv_block` (volume terms) | **514 EiB** (`W1-B12`), **136 ZiB** (`W1-B16`), **32.0 YiB** (`W1-B20`). |
-| **Encryption-Volume Budget `Q` (`<= 2^-48`)** | `Adv_IV + Adv_block` (volume terms; `< 2^-47` total with max non-volume ceilings) | **8.03 PiB** (`W1-B12`), **2.12 EiB** (`W1-B16`), **512 EiB** (`W1-B20`). |
-| **Context Commitment (`ra-CMT`)** | `256`-bit `MCV` + `512`-bit `ADH` | **`2^128` work** (full 128-bit collision resistance). |
+| **Encryption-Volume Budget `Q` (`<= 2^-48`)** | `Adv_IV + Adv_block` (volume terms; `< 2^-47.6` total with max non-volume ceilings) | **8.03 PiB** (`W1-B12`), **2.12 EiB** (`W1-B16`), **512 EiB** (`W1-B20`). |
+| **Context Commitment (`ra-CMT`)** | `256`-bit `MCV` + `512`-bit `ADH` | **`2^128` classical work** (full 128-bit classical collision resistance; `~2^85` memory-unbounded BHT quantum). |
 
 ---
 
@@ -454,12 +470,12 @@ For `r >= 1`, `Adv_block / Adv_IV approx (CL / 1 MiB)^2` (at `k = 19, r = 1`, `2
 
 * **Constant-Time & Zeroization:** Compare `hdr_MCV` and `exp_MCV` in constant time. Zeroize `DKM` on `MCV` mismatch, and zeroize `DKM`, `CEK`, staging buffers, and GCM contexts on eviction, error, or close. GC runtimes (Go, Java, .NET, Python) cannot guarantee physical zeroization; use native FIPS modules or HSMs where strict memory hygiene is required.
 * **No Unauthenticated Plaintext Release:** Buffer each chunk and verify its 16-byte GCM tag before emitting plaintext; wipe speculative buffers on failure. Streaming callers needing whole-message atomicity MUST stage output until `LCF = 0x01` succeeds at EOF.
-* **Root Key Pre-Processing & Key Rotation:** `UK` MUST be a 32-byte uniform key. Extract DH/ECDH secrets via SP 800-56C Rev. 2 (HMAC-SHA-512); ML-KEM-1024 outputs a 32-byte uniform secret (SP 800-56C extraction RECOMMENDED for transcript binding); stretch passwords via SP 800-132 (PBKDF2-HMAC-SHA-512) or Argon2id (non-FIPS). Because `MCV` serves as an offline verifier for `(UK, AD)` guesses, strong stretching parameters are essential for password-derived keys. For `UK` rotation, store Key IDs out-of-band (optionally binding `key_id` into `AD`) and avoid timing or error oracles during multi-key trial decryption via `MCV`.
-* **Delegated `DKM` Security Boundaries:** `DKM` is a full read/write capability for its message; a compromised reader worker holding `DKM` can forge valid chunks for any `CHN` of that message. Parallel encryption workers sharing a delegated `DKM` MUST enforce disjoint `CHN` partitioning externally to preserve the write-once-per-`CHN` invariant (Section 7.4).
-* **No Position Commitment (`ra-CMT-p`) & Rollback Protection:** AES-GCM is not key-committing, so a malicious encryptor knowing `UK` can craft a chunk valid at two `CHN`s; authenticate chunk hashes externally if that threat model applies. Whole-object rollback under the same `(profile, UK, AD)` is outside stateless AEAD; include an object ID and version/generation in `AD` for mutable objects.
+* **Root Key Pre-Processing & Key Rotation:** `UK` MUST be a 32-byte uniform key. Extract DH/ECDH secrets via SP 800-56C Rev. 2 (HMAC-SHA-512); ML-KEM-1024 outputs a 32-byte uniform secret (SP 800-56C extraction RECOMMENDED for transcript binding); stretch passwords via SP 800-132 (PBKDF2-HMAC-SHA-512) or Argon2id (non-FIPS). Because `MCV` serves as an offline verifier for `(UK, AD)` guesses, strong stretching parameters are essential for password-derived keys. For `UK` rotation, store Key IDs out-of-band (optionally binding `key_id` into `AD`); where multi-key trial decryption via `MCV` is unavoidable, bound candidate keys and avoid exposing distinct verification timing or error oracles.
+* **Delegated `DKM` Security Boundaries:** HSM-resident `DKM`/`CEK` derivation (keeping `CEK` non-extractable inside the HSM) and delegated `DKM` export (keeping `UK` isolated while exposing `DKM` and derived `CEK`s inside the worker's module boundary) are distinct deployment architectures. Exporting `DKM` (a key CSP under FIPS 140-3 IG `9.5.A`) across remote FIPS module boundaries MUST use an approved SSP-establishment or key-transport channel (IG `D.F`/`D.G`, never plaintext). Moreover, `DKM` is a full read/write capability for its message: a compromised reader worker holding `DKM` can forge valid chunks for any `CHN`, and parallel encryption workers sharing a delegated `DKM` MUST enforce both disjoint `CHN` partitioning and **at most one `LCF = 0x01` terminal chunk** externally to preserve the write-once-per-`CHN` and well-formed-message invariants (Section 7.4).
+* **Whole-Message `CMT-4`, No Position Commitment (`ra-CMT-p`), & Rollback Protection:** Because `StartDec` and `DecChunk` are deterministic for any fixed `(profile, UK, AD, Header)` and canonical framing fixes chunk boundaries and `LCF`, header context commitment (`ra-CMT`) strictly implies whole-message `CMT-4` context commitment over `(profile, UK, AD, M)`. Because AES-GCM itself is not key-committing, a malicious encryptor knowing `UK` can craft a single chunk valid at two distinct `CHN`s **across distinct epochs** (different `CEK`s, including every distinct pair of chunks when `r = 0`); within a single epoch (`r > 0`), identical-length 9-byte `chunk_ad` values under one `CEK` and fixed `IV`/`CTX`/`TAG` make within-epoch equivocation impossible unless `H = E_CEK(0^128) = 0^128` (`2^128` classical work). Authenticate chunk hashes externally if cross-epoch position equivocation is in scope. Whole-object rollback under the same `(profile, UK, AD)` is outside stateless AEAD; include an object ID and version/generation in `AD` for mutable objects.
 * **HKDF Separation Rationale:** Separating `DKM` (`HKDF-Extract`), `MCV` (`HKDF-Expand("WM")`), and `CEK` (`HKDF-Expand("WE" || EpochID)`) preserves HSM/Java CSP boundaries (non-extractable keys vs. public data), satisfies RFC 5869 §2.3 (`|PRK| == HashLen`), and matches the 2-HMAC cost of single-call `key || commitment` slicing.
 * **VM Snapshot / Clone / Fork Safety:** Duplicated DRBG state across VM snapshots, live clones, or `fork()` causes `(CEK, IV)` reuse under AES-GCM, leaking plaintext XORs and recovering the GHASH authentication key `H`. Deployments MUST ensure OS/module DRBG reseeding on fork/snapshot (`VMGENID`, `MADV_WIPEONFORK`) and SHOULD request prediction resistance for `RMS` where supported. Even with DRBG reseeding, resuming a live `StreamEncryptor` across two clones encrypts two plaintexts at the same `CHN` under the same `CEK` (which `W1-B20` `r = 0` cannot isolate); never continue an in-flight encryption session across a snapshot or clone.
-* **Thread Safety, DRBG Contention, Caching, Errors & Zero-Copy:** Stateless `EncChunk`/`DecChunk` are lock-free; high-throughput `W1-B12` encryption SHOULD use thread-local DRBG instances to avoid lock contention. Random-access readers SHOULD use per-thread or lock-sharded LRU caches mapping `EpochID -> AES256_GCM_Context` (or `CEK`/`hCEK` per Section 4.2). Return a single opaque decryption error to untrusted callers and SHOULD rate-limit repeated decryption failures per object/key where feasible. For zero-copy I/O, allocate one `CL + 28` B buffer (`buf[0..12]` IV, `buf[12..12+len]` PTX/CTX, `buf[12+len..28+len]` TAG; note Go overlap and PKCS#11 aliasing caveats in Section 4.2) and keep 9 B `chunk_ad` on the stack.
+* **Thread Safety, DRBG Contention, Caching, Errors & Zero-Copy:** Stateless `EncChunk`/`DecChunk` are lock-free; high-throughput `W1-B12` encryption SHOULD use thread-local DRBG instances to avoid lock contention. Random-access readers SHOULD use per-thread or lock-sharded LRU caches mapping `EpochID -> AES256_GCM_Context` (or `CEK`/`hCEK` per Section 4.2). Return a single opaque decryption error to untrusted callers as defense-in-depth and SHOULD rate-limit repeated decryption failures per object/key where feasible (note that publicly computable structural/framing failures—`profile` validity, `|Header| != 64`, `Valid(L)`, canonical chunk lengths, and EOF truncation—are simulatable from public inputs without affecting `ra-ROR` and may safely be surfaced for diagnostics). For zero-copy I/O, allocate one `CL + 28` B buffer (`buf[0..12]` IV, `buf[12..12+len]` PTX/CTX, `buf[12+len..28+len]` TAG; note Go overlap and PKCS#11 aliasing caveats in Section 4.2) and keep 9 B `chunk_ad` on the stack.
 
 ---
 
