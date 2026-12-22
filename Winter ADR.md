@@ -29,6 +29,7 @@ This document records the key cryptographic, systems, and API design decisions b
 ### Security Boundaries & API Ergonomics
 
 * [ADR-13: Positionless Context Commitment (`ra-CMT` via 32-Byte `MCV`) vs. Position Commitment (`ra-CMT-p`)](#adr-13-positionless-context-commitment-ra-cmt-via-32-byte-mcv-vs-position-commitment-ra-cmt-p)
+* [ADR-17: 32-Byte `MCV` over 48-Byte or 64-Byte `MCV`](#adr-17-32-byte-mcv-over-48-byte-or-64-byte-mcv)
 * [ADR-14: Strict Write-Once-Per-`CHN` and Permanent Abort-on-Error (No In-Place Rewrites or Retries)](#adr-14-strict-write-once-per-chn-and-permanent-abort-on-error-no-in-place-rewrites-or-retries)
 * [ADR-15: Opaque Decryption Errors, Out-of-Band Profiles, and External Multi-Member Framing](#adr-15-opaque-decryption-errors-out-of-band-profiles-and-external-multi-member-framing)
 
@@ -149,11 +150,11 @@ This document records the key cryptographic, systems, and API design decisions b
 
 ### ADR-08: Auto-Coupled Key Rotation (`r = max(0, 20 - k)`) over Fixed Segment Masks
 
-* **Context:** C2SP FLOE uses a fixed rotation mask `AEAD_ROTATION_MASK = 20` ($2^{20} = 1{,}048{,}576$ segments per key regardless of segment size). This forces operators to reason about two independent knobs (`r` and `CL`) and produces severe wearout cliffs: at 4 KiB segments, FLOE's global $\le 2^{-32}$ budget drops to ~0.12 EiB, while at 4 MiB segments a single AES-GCM key encrypts 4 TiB of data.
+* **Context:** C2SP FLOE uses a fixed rotation mask `AEAD_ROTATION_MASK = 20` ($2^{20} = 1{,}048{,}576$ segments per key regardless of segment size). This forces operators to reason about two independent knobs (`r` and `CL`) and produces severe wearout cliffs: at 4 KiB segments, FLOE's global $\le 2^{-32}$ budget drops to ~0.125 EiB, while at 4 MiB segments a single AES-GCM key encrypts 4 TiB of data.
 * **Decision:** Couple the epoch shift $r$ deterministically to the chunk-size exponent $k$ via $r = \max(0, 20 - k)$, removing `r` as a user-configurable parameter.
 * **Rationale:**
   1. **Zero rotation misconfiguration:** Operators pick one profile (`W1-B12`, `W1-B16`, or `W1-B20`) based on I/O and RAM constraints and automatically get optimal 1 MiB epoch amortization.
-  2. **Orders-of-magnitude higher wearout headroom:** Compared to FLOE's fixed $r = 20$, WINTER achieves ~**4,100x** more global volume at 4 KiB (`514 EiB` vs. `0.12 EiB`), ~**70,000x** more at 64 KiB (`136 ZiB` vs. `1.99 EiB`), and **> 2,000,000x** more at 1 MiB (`32.0 YiB` vs. `16.0 EiB`).
+  2. **Orders-of-magnitude higher wearout headroom:** Compared to FLOE's fixed $r = 20$, WINTER achieves ~**4,112x** more global volume at 4 KiB (`514 EiB` vs. `0.125 EiB`), ~**70,000x** more at 64 KiB (`136 ZiB` vs. `1.99 EiB`), and **> 2,000,000x** more at 1 MiB (`32.0 YiB` vs. `16.0 EiB`).
 * **Trade-offs / Consequences:** On a **remote network HSM** where each `C_DeriveKey` + `C_MessageEncryptInit` round-trip costs milliseconds, rotating every 1 MiB can bottleneck throughput compared to FLOE's once-per-64-GiB-to-1-TiB rotation. Deployments using remote network HSMs for bulk data should either run `StartEnc`/`StartDec` on the HSM and pass `DKM` into a local FIPS software module, or use a local PCIe HSM.
 
 ### ADR-09: 32-Byte Random Message Salt (`RMS`) over Shorter Nonces
@@ -184,8 +185,8 @@ This document records the key cryptographic, systems, and API design decisions b
 * **Context:** Most streaming and envelope formats place random inputs before derived authenticators (`salt || tag`), matching both encryption order (sample `RMS`, then derive `DKM` and `MCV`) and decryption order (read `RMS` before deriving `DKM` to verify `MCV`). Under an ideal DRBG, `MCV || RMS` and `RMS || MCV` are equally indistinguishable from uniform random on the wire (ADR-10), making the field order look arbitrary at first glance.
 * **Decision:** Place the 32-byte PRF output `MCV` ahead of the 32-byte random message salt `RMS`, fixing the 64-byte header layout as `MCV[32] || RMS[32]`.
 * **Rationale:**
-  1. **Leading-byte whitening for range-partitioned storage:** When range-partitioned cloud stores or indexes derive object keys or shard prefixes from leading header bytes, placing the PRF output `MCV` first whitens biased or structured RNG outputs in `RMS`. Even a single varying bit in `RMS`, `AD`, or `UK` avalanches uniformly across all 32 leading bytes.
-  2. **Resistance to partition hot-spotting:** Under `RMS || MCV`, a malicious encryptor holding `UK` can choose colliding leading bytes in `RMS` in $O(1)$ work to hot-spot storage partitions. Under `MCV || RMS`, forcing a target $b$-bit prefix in a `StartDec`-verified header requires $\Theta(2^b)$ classical work per object.
+  1. **Leading-byte whitening for range-partitioned storage:** When range-partitioned cloud stores or indexes derive object keys or shard prefixes from leading header bytes, placing the PRF output `MCV` first diffuses biased or structured RNG outputs in `RMS` (without amplifying input min-entropy). Even a single varying bit in `RMS`, `AD`, or `UK` avalanches uniformly across all 32 leading bytes.
+  2. **Resistance to partition hot-spotting:** Under `RMS || MCV`, a malicious encryptor holding `UK` can choose colliding leading bytes in `RMS` in $O(1)$ work to hot-spot storage partitions. Under `MCV || RMS`, forcing a target $b$-bit prefix in a `StartDec`-verified header requires $\Theta(2^b)$ expected classical work per object in the random-oracle model for `SHA-512`.
   3. **Negligible buffering cost:** Although `StartDec` must read bytes `32..63` (`RMS`) before verifying bytes `0..31` (`MCV`), the entire header is only 64 bytes—one CPU cache line and far smaller than any practical I/O read buffer.
 * **Trade-offs / Consequences:** Reverses the usual input-before-output wire convention, requiring `StartEnc` to compute `MCV` before flushing byte 0 and `StartDec` to buffer all 64 header bytes before starting `HKDF-Extract` (negligible at 64 bytes). Callers using leading header bytes as storage keys must also remember that `MCV` serves strictly as a uniform context-derived identifier/prefix over `(profile, UK, RMS, AD)`, not a content-addressing hash of the ciphertext chunks.
 
@@ -221,6 +222,17 @@ This document records the key cryptographic, systems, and API design decisions b
   1. **Decouples commitment from AES-GCM:** `MCV = HKDF-Expand(DKM, "WM", 32)` binds `(profile, UK, RMS, AD)` with 128-bit collision resistance at zero per-chunk wire cost.
   2. **Avoids per-chunk commitment bloat:** Achieving `ra-CMT-p` on top of non-committing AES-GCM requires either a per-chunk commitment tag (adding 16 to 32 bytes to every chunk) or replacing AES-GCM with a non-FIPS committing AEAD.
 * **Trade-offs / Consequences:** Applications whose threat model includes a malicious encryptor attempting chunk-position equivocation must authenticate chunk hashes externally. Also, because `MCV` is a header-only verifier, password-derived `UK`s must use strong stretching (SP 800-132 PBKDF2-HMAC-SHA-512 or Argon2id) to resist offline dictionary attacks against `MCV`.
+
+### ADR-17: 32-Byte `MCV` over 48-Byte or 64-Byte `MCV`
+
+* **Context:** Because `HKDF-Expand(DKM, "WM", L)` with `HMAC-SHA-512` already computes a full 64-byte digest in a single iteration ($n = 1$) before truncating to 32 bytes via `Left_256`, retaining 48 bytes or 64 bytes for `MCV` would cost zero additional SHA-512 compressions. In the abstract, memory-unbounded BHT quantum collision model, 32-byte `MCV` provides ~85-bit collision security (NIST Category 2), whereas 48-byte `MCV` reaches ~128-bit BHT collision security (NIST Category 4 / SHA-384 bar) and 64-byte `MCV` reaches ~171-bit BHT collision security.
+* **Decision:** Keep `MCV` at **32 bytes** (256 bits) for WINTER v1. If a future profile or v2 ever requires $> 32$-byte `MCV` for strict defense / CNSA 2.0 procurement, choose **48 bytes** rather than 64 bytes.
+* **Rationale:**
+  1. **64-byte cache-line header and small-object wire efficiency:** With 32-byte `MCV`, the header `MCV[32] || RMS[32]` is a clean 64-byte power of two (one CPU cache line) with a 92-byte empty/small-object floor - beating FLOE's 106-byte overhead starting at chunk 1. Widening `MCV` to 48 bytes produces a non-power-of-two 80-byte header, raises tiny-object overhead by 17% (92 B to 108 B), and pushes exact-multiple wire break-even against FLOE out from chunk 5 to chunk 9.
+  2. **Unanimous ecosystem alignment:** Every contemporary peer - C2SP FLOE, C2SP Cobblestone, DNDK-GCM, AWS Encryption SDK v2, and current IETF CFRG committing-AEAD drafts - uses a 32-byte commitment tag.
+  3. **Threat-model coherence:** Finding a second valid `(P, UK, AD)` opening for a *fixed, honest* header is a second-preimage search requiring $2^{128}$ Grover work even at 32 bytes, and online `StartDec` forgery resistance ($q_{\text{sd}} / 2^{256}$) is already negligible. The ~85-bit BHT bound applies only to an offline malicious encryptor with $2^{85}$ units of coherent qRAM - yet WINTER explicitly leaves cross-epoch `ra-CMT-p` out of scope (ADR-13), where a malicious encryptor holding `UK` can already equivocate chunks in $O(1)$ classical time.
+  4. **Why 48 bytes is strictly preferable to 64 bytes if $> 32$ bytes is ever needed:** 48 bytes (384 bits) already achieves ~128-bit memory-unbounded BHT collision resistance, matching AES-256's 128-bit Grover key-search margin and NSA CNSA 2.0's minimum 384-bit digest requirement. Extending further to 64 bytes buys ~171-bit BHT collision headroom that cannot be cashed in while AES-256 keys remain at 128-bit Grover security, while bloating every header to 96 bytes for no practical security gain.
+* **Trade-offs / Consequences:** Strict defense or national-security auditors who mechanically prohibit any 256-bit collision-resistant digest under CNSA 2.0 checklists may note the 32-byte `MCV` truncation; commercial cloud storage and database adopters gain a 64-byte cache-line header, 1-chunk wire advantage over FLOE, and full alignment with the 32-byte commitment ecosystem.
 
 ### ADR-14: Strict Write-Once-Per-`CHN` and Permanent Abort-on-Error (No In-Place Rewrites or Retries)
 
