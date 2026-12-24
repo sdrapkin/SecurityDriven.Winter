@@ -156,6 +156,20 @@ This document records the key cryptographic, systems, and API design decisions b
   1. **Zero rotation misconfiguration:** Operators pick one profile (`W1-B12`, `W1-B16`, or `W1-B20`) based on I/O and RAM constraints and automatically get optimal 1 MiB epoch amortization.
   2. **Orders-of-magnitude higher wearout headroom:** Compared to FLOE's fixed $r = 20$, WINTER achieves ~**4,112x** more global volume at 4 KiB (`514 EiB` vs. `0.125 EiB`), ~**70,000x** more at 64 KiB (`136 ZiB` vs. `1.99 EiB`), and **> 2,000,000x** more at 1 MiB (`32.0 YiB` vs. `16.0 EiB`).
 * **Trade-offs / Consequences:** On a **remote network HSM** where each `C_DeriveKey` + `C_MessageEncryptInit` round-trip costs milliseconds, rotating every 1 MiB can bottleneck throughput compared to FLOE's once-per-64-GiB-to-1-TiB rotation. Deployments using remote network HSMs for bulk data should either run `StartEnc`/`StartDec` on the HSM and pass `DKM` into a local FIPS software module, or use a local PCIe HSM.
+* **Alternative considered (`r = min(4, max(0, 20 - k))`, capping $m \le 16$):**
+  Capping small-chunk reuse at 16 chunks/key would leave `W1-B16`..`W1-B24`
+  unchanged while lifting `W1-B12`..`W1-B15` global capacity by $2.07\times$ to
+  $17\times$ (`W1-B12` rises from 514 EiB / 8.03 PiB to 8.53 ZiB / 137 PiB at
+  $\le 2^{-32}$ / $\le 2^{-48}$) and still amortizing 93.75% of raw KDF work.
+  WINTER v1 retains uniform 1 MiB epochs (`r = max(0, 20 - k)`) to keep
+  black-box FIPS key-setup and GHASH table initialization amortized past 64 KiB,
+  avoid up to $16\times$ more PKCS#11 HSM `C_DeriveKey`/`C_DestroyObject`
+  lifecycles on `W1-B12`, preserve 1 MiB (256-page) extent locality under a
+  1-slot epoch cache on 4 KiB page stores, and maintain one constant epoch rule
+  (with `W1-B12` already clearing 514 EiB at $\le 2^{-32}$, while fleets
+  targeting $\le 2^{-48}$ select `W1-B16` or `W1-B20`). Re-evaluating an
+  $m \le 16$ cap after empirical FIPS module sweeps remains a clean candidate
+  for a future v2 profile family.
 
 ### ADR-09: 32-Byte Random Message Salt (`RMS`) over Shorter Nonces
 
@@ -209,6 +223,18 @@ This document records the key cryptographic, systems, and API design decisions b
   2. **Native CPU endianness:** x86-64 and ARM64 are little-endian; using `encode_le64` everywhere keeps integer serialization uniform and zero-cost.
   3. **Safe profile guardrails:** Bounding $k \in [12, 24]$ prevents sub-4 KiB overhead blowups and $> 16\text{ MiB}$ RAM blowups while giving deployments 3 clear defaults.
 * **Trade-offs / Consequences:** Implementations in fixed-width languages must use checked 128-bit arithmetic for random-access byte offsets (`64 + i * S`) to avoid 64-bit overflow on extreme theoretical sizes.
+* **Why all 13 profiles remain valid (rather than only the 3 defaults or capping at `W1-B20`):**
+  Restricting v1 to `{W1-B12, W1-B16, W1-B20}` - or capping at `W1-B20` - would
+  bound maximum streaming buffers at 1 MiB and tighten the worst-case
+  multi-profile GHASH forgery bound by $16\times$ (4 bits, vs. `W1-B24`).
+  WINTER v1 keeps all 13 profiles normative because the parametric rule adds
+  virtually zero library complexity (a single $k \in [12, 24]$ range check),
+  enables 1:1 page alignment for real storage engines between the defaults
+  (e.g., 8 KiB PostgreSQL pages on `W1-B13`, 16 KiB InnoDB pages on `W1-B14`,
+  128 KiB ZFS records on `W1-B17`, and coarse 2-16 MiB object stripes), and
+  cleanly separates *library conformance* (support all 13 for interop) from
+  *application policy* (pin a single expected profile - typically `W1-B12`,
+  `W1-B16`, or `W1-B20` - rather than accepting untrusted caller choices).
 
 ---
 
