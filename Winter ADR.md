@@ -15,7 +15,7 @@ This document records the key cryptographic, systems, and API design decisions b
 ### Nonce Strategy, Rotation & Wearout Resistance
 
 * [ADR-06: Module-Generated Random 12-Byte IVs on the Wire over Deterministic IVs](#adr-06-module-generated-random-12-byte-ivs-on-the-wire-over-deterministic-ivs)
-* [ADR-07: Why 1 MiB Is the AES-GCM Epoch Sweet Spot](#adr-07-why-1-mib-is-the-aes-gcm-epoch-sweet-spot)
+* [ADR-07: The 1 MiB Chunk-Size Crossover and Epoch Amortization Target](#adr-07-the-1-mib-chunk-size-crossover-and-epoch-amortization-target)
 * [ADR-08: Auto-Coupled Key Rotation (`r = max(0, 20 - k)`) over Fixed Segment Masks](#adr-08-auto-coupled-key-rotation-r--max0-20---k-over-fixed-segment-masks)
 * [ADR-09: 32-Byte Random Message Salt (`RMS`) over Shorter Nonces](#adr-09-32-byte-random-message-salt-rms-over-shorter-nonces)
 
@@ -55,7 +55,7 @@ This document records the key cryptographic, systems, and API design decisions b
   1. **Strict RFC 5869 §2.3 compliance:** RFC 5869 §2.3 mandates $|\text{PRK}| \ge \text{HashLen}$. Strict providers (such as Java 25 `SunJCE` `HKDFParameterSpec.expandOnly` and strict PKCS#11 v3.0 HSMs) reject PRKs shorter than `HashLen`. Extracting into a full 64-byte `DKM` guarantees interoperability across every strict HKDF implementation.
   2. **Root-key isolation (`UK` compartmentalization):** `StartEnc` and `StartDec` can run inside an isolated key-management service or HSM holding `UK`, returning only the per-message `DKM` to distributed chunk workers. Compromise of `DKM` exposes only that single message, never `UK` or other messages.
   3. **Hardware cache-line alignment:** At 64 bytes, the entire immutable per-message session state (`DKM`) fits in exactly one CPU cache line.
-* **Trade-offs / Consequences:** Adds one `HMAC-SHA-512` call during `StartEnc`/`StartDec` (negligible per message) and requires session-scoped `hDKM` handles on PKCS#11 HSMs to stay inside the HSM session unless workers re-run `StartDec`. In addition, passing `UK` through `HKDF-Extract` does **not** relax the requirement that `UK` be a uniform, full-entropy 32-byte key: unlike one-shot key-agreement extraction over a longer shared secret, WINTER fixes `|UK| = 32` bytes and reuses `UK` across messages under adversary-influenced salts, relying on `HKDF-Extract` as a multi-user dual-PRF (ADR-01) and PRK widener rather than a randomness extractor for biased or low-entropy inputs. Non-uniform secrets (such as raw ECDH/KEM outputs or passphrases; see ADR-13) must be extracted or stretched into a uniform 32-byte `UK` before being passed to WINTER.
+* **Trade-offs / Consequences:** Adds one `HMAC-SHA-512` call during `StartEnc`/`StartDec` (negligible per message). HSM-resident non-extractable `DKM`/`CEK` derivation and delegated `DKM` export are distinct architectures: exporting `DKM` across remote module boundaries requires FIPS 140-3 IG `9.5.A` and `D.F/D.G` approved key transport (never plaintext), and `DKM` is a full read/write capability for that message (a compromised decrypt worker can forge any `CHN`, and parallel encryptors sharing `DKM` must enforce disjoint `CHN` ranges and at most one `LCF = 0x01` chunk). In addition, passing `UK` through `HKDF-Extract` does **not** relax the requirement that `UK` be a uniform, full-entropy 32-byte key: unlike one-shot key-agreement extraction over a longer shared secret, WINTER fixes `|UK| = 32` bytes and reuses `UK` across messages under adversary-influenced salts, relying on `HKDF-Extract` as a multi-user dual-PRF (ADR-01) and PRK widener rather than a randomness extractor for biased or low-entropy inputs. Non-uniform secrets (such as raw ECDH/KEM outputs or passphrases; see ADR-13) must be extracted or stretched into a uniform 32-byte `UK` before being passed to WINTER.
 
 ### ADR-03: Separate `HKDF-Expand` Calls for `MCV` and `CEK` (Rather Than Slicing One Output)
 
@@ -95,15 +95,15 @@ This document records the key cryptographic, systems, and API design decisions b
 
 ### ADR-06: Module-Generated Random 12-Byte IVs on the Wire over Deterministic IVs
 
-* **Context:** Earlier streaming AEADs (STREAM, Google Tink `SE1`) construct deterministic 96-bit AES-GCM IVs from `(Prefix || CHN || LCF)` to save 12 bytes per chunk on the wire. However, FIPS 140-3 Implementation Guidance (IG) Section C.H strictly restricts AES-GCM IV construction, and black-box FIPS modules (OpenSSL 3 FIPS provider, Go `GOFIPS140`, Java `SunPKCS11`, PKCS#11 v3.0 HSMs) enforce internal Approved DRBG IV generation (Scenario 2) rather than allowing callers to inject arbitrary deterministic nonces. (C2SP FLOE adopts the exact same 12-byte random-IV-on-the-wire approach for this reason.)
+* **Context:** Earlier streaming AEADs (STREAM, Google Tink `SE1`) construct caller-supplied deterministic 96-bit AES-GCM IVs from `(Prefix || CHN || LCF)` to save 12 bytes per chunk, while C2SP Cobblestone uses internal deterministic XOR-counter nonces (FIPS 140-3 IG Section C.H Scenario 3, or Scenarios 4/5 where approved). However, IG Section C.H restricts AES-GCM IV construction, and generic black-box FIPS modules (OpenSSL 3 FIPS provider, Go `GOFIPS140`, Rust `aws-lc-rs`, PKCS#11 v3.0 HSMs) broadly expose module-internal Approved DRBG IV generation (Scenario 2) rather than arbitrary caller-supplied nonces or internal XOR-counter primitives. (C2SP FLOE adopts the exact same 12-byte random-IV-on-the-wire approach for this reason.)
 * **Decision:** Generate a fresh 96-bit random `IV` internally inside the FIPS cryptographic module via an SP 800-90A Rev. 1 Approved DRBG for every chunk, prepend it verbatim to each wire chunk (`IV || CTX || TAG`), and bind chunk position and finality via AES-GCM's 9-byte AAD (`encode_le64(CHN) || LCF`).
 * **Rationale:**
-  1. **Native FIPS 140-3 IG Section C.H Scenario 2 compliance:** Works out of the box with `EVP_EncryptInit_ex2(..., iv=NULL)`, Go `cipher.NewGCMWithRandomNonce`, Rust `aws-lc-rs` `RandomizedNonceKey`, and PKCS#11 v3.0 `CKG_GENERATE_RANDOM`.
+  1. **Native FIPS 140-3 IG Section C.H Scenario 2 compliance:** Works out of the box with `EVP_EncryptInit_ex2(..., iv=NULL)`, Go `cipher.NewGCMWithRandomNonce`, Rust `aws-lc-rs` `RandomizedNonceKey`, and PKCS#11 v3.0 `CKG_GENERATE_RANDOM` (caller-supplied IV stacks such as Windows CNG/`.NET` fall outside Scenario 2 and require a module-approved IV arrangement).
   2. **Stateless parallel encryption:** Distributed workers can encrypt arbitrary chunks concurrently without coordinating a shared monotonic IV counter.
   3. **Negligible per-key IV collision risk:** Under WINTER's write-once-per-`CHN` invariant and 1 MiB epoch target, each `CEK` encrypts at most $2^8 = 256$ chunks (over $16{,}000{,}000\times$ below SP 800-38D's $2^{32}$ per-key invocation limit).
-* **Trade-offs / Consequences:** Adds 12 bytes of wire overhead per chunk (0.29% at 4 KiB, 0.018% at 64 KiB, 0.0011% at 1 MiB) and requires proper OS/module DRBG reseeding across VM snapshots and `fork()`.
+* **Trade-offs / Consequences:** Adds 12 bytes of wire overhead per chunk (0.29% at 4 KiB, 0.018% at 64 KiB, 0.0011% at 1 MiB) and requires fresh DRBG instantiation entropy on cold restarts plus reseeding across VM snapshots, clones, and `fork()` (duplicated DRBG state repeats `RMS` and chunk `IV`s - breaking even single-use $r = 0$ profiles - leaking plaintext XORs and GHASH key $H$).
 
-### ADR-07: Why 1 MiB Is the AES-GCM Epoch Sweet Spot
+### ADR-07: The 1 MiB Chunk-Size Crossover and Epoch Amortization Target
 
 * **Context:** When using AES-256-GCM with 96-bit random IVs, a key epoch of $B$ bytes split into $m = 2^r \ge 1$ chunks of plaintext length $CL = B / m$ bytes faces two competing wearout bounds: AES-GCM's 128-bit block birthday bound (`Adv_block`) and the 96-bit random IV collision bound (`Adv_IV`).
 * **Decision:** Target a **1 MiB** ($2^{20}$ B) epoch for all chunk sizes $CL \le 1\text{ MiB}$, and use single-use keys ($m = 1$, $r = 0$) for all chunk sizes $CL \ge 1\text{ MiB}$.
@@ -118,23 +118,15 @@ This document records the key cryptographic, systems, and API design decisions b
      *(where $2^{137} = 16^2 \cdot 2^{129}$ converts 128-bit block counts to bytes).*
      At $m = 1$, `Adv_IV = 0` and per-byte wearout hits its theoretical floor $B / 2^{137}$. Splitting that same $B$ bytes into $m \ge 2$ chunks under the same key adds the quadratic IV collision penalty $m(m - 1) / (B \cdot 2^{97})$ (plus extra `J_0` blocks). Thus, chopping a large epoch into smaller chunks under the same key never reduces wearout; it strictly worsens it.
 
-  2. **Why 1 MiB falls directly out of AES-GCM's constants:**
-     Substituting $m = B / CL$ (for $m \ge 2$) gives:
-
+  2. **The 1 MiB chunk-size crossover ($m \ge 2$):**
+     Substituting $B = m \cdot CL$ into $\sigma = B/16 + m + 1$ and dividing $\mathrm{Adv}_{\mathrm{block}} / Q$ by $\mathrm{Adv}_{\mathrm{IV}} / Q$ gives:
      $$
-     \frac{\text{Adv}_{\text{block}}}{Q} \approx \frac{B}{2^{137}}, \qquad \frac{\text{Adv}_{\text{IV}}}{Q} \approx \frac{B - CL}{CL^2 \cdot 2^{97}} \approx \frac{B}{CL^2 \cdot 2^{97}}
+     \frac{\text{Adv}_{\text{block}}}{\text{Adv}_{\text{IV}}} = \frac{m}{m - 1} \left(\frac{CL}{1\text{ MiB}}\right)^2 \left(1 + O\left(\frac{16}{CL}\right)\right)
      $$
-
-     Dividing the two terms cancels $B$ completely:
-
-     $$
-     \frac{\text{Adv}_{\text{block}}}{\text{Adv}_{\text{IV}}} \approx \frac{CL^2}{2^{40}} = \left(\frac{CL}{2^{20}\text{ B}}\right)^2 = \left(\frac{CL}{1\text{ MiB}}\right)^2
-     $$
-
-     The **1 MiB** crossover is an intrinsic constant of AES-GCM ($\sqrt{2^{137 - 97}} = 2^{20}\text{ B} = 1\text{ MiB}$), determined solely by its 128-bit block size versus its 96-bit random IV.
+     For $m \gg 1$, $m/(m-1) \to 1$, so the ratio is asymptotically independent of epoch size $B$ with a leading-order crossover approaching **chunk size** $CL = 1\text{ MiB}$ (exact limit $2^{20} - 16\text{ B}$; among power-of-two chunks with $m \ge 2$, every $CL \le 512\text{ KiB}$ is IV-dominated and every $CL \ge 1\text{ MiB}$ is block-dominated). This directly motivates pinning single-use keys ($r = 0$) at $CL \ge 1\text{ MiB}$.
 
   3. **Why B > 1 MiB is strictly dominated when CL <= 1 MiB:**
-     * **Below 1 MiB per key:** Per-chunk `HKDF-SHA-512` + AES-256 key expansion degrades small-chunk CPU throughput (e.g., FLOE's OpenSSL benchmarks show 4 KiB throughput dropping from ~3,000 MB/s to ~800 MB/s at $r = 0$). By $B = 1\text{ MiB}$ (`256 x 4 KiB` or `16 x 64 KiB`), key derivation is amortized over 65,536 AES blocks and drops into the noise floor (~0.05% to 0.1% of CPU work).
+     * **Below 1 MiB per key ($CL < 1\text{ MiB}$):** Because wearout alone always favors $m = 1$, choosing $B = 1\text{ MiB}$ for $k < 20$ is a uniform engineering amortization target. Per-chunk `HKDF-SHA-512` + AES-256 key expansion degrades small-chunk throughput (e.g., FLOE's OpenSSL benchmarks show 4 KiB throughput dropping from ~3,000 MB/s to ~800 MB/s at $r = 0$), whereas $B = 1\text{ MiB}$ amortizes key setup over 65,536 AES blocks ($16\times$–$256\times$ fewer setups). On `W1-B12`, unamortized per-chunk `DRBG(12)` calls may flatten throughput before $B = 1\text{ MiB}$, trading tighter $\le 2^{-48}$ headroom (8.03 PiB at 1 MiB vs. 136.5 PiB at 64 KiB, $m = 16$; see ADR-08) for one uniform rule across all $k \le 20$.
      * **Above 1 MiB per key (CL <= 1 MiB):** CPU throughput has already plateaued, so enlarging $B$ buys virtually zero speed while cutting global volume capacity $Q$ linearly ($1 / B$). Under strict budgets or small chunks, that loss is steep:
 
      | Profile (`CL`) | Epoch Size `B` | Chunks / Key (`m`) | Volume Budget `Q` (`<= 2^-32`) | Volume Budget `Q` (`<= 2^-48`) |
@@ -146,14 +138,14 @@ This document records the key cryptographic, systems, and API design decisions b
      | `W1-B20` (1 MiB) | 2 MiB | 2 | 10.7 YiB *(3x drop)* | 171 EiB |
 
      * **When CL > 1 MiB (`W1-B21`..`W1-B24`):** A single chunk already sits past the CPU amortization knee, so WINTER pins $r = 0$ ($m = 1$, single-use keys). This eliminates `Adv_IV` completely and keeps $B = CL$ as small as possible, sustaining **2.00 to 16.0 YiB** at $\le 2^{-32}$ (and **32 to 256 EiB** at $\le 2^{-48}$).
-* **Trade-offs / Consequences:** 1 MiB is the exact Pareto knee on local CPUs with AES-NI/ARMv8-CE. The only environment where larger epochs improve throughput is a high-latency remote network HSM (see ADR-08).
+* **Trade-offs / Consequences:** Choosing $B = 1\text{ MiB}$ for $k < 20$ trades small-chunk $\le 2^{-48}$ headroom for $16\times$–$256\times$ key-setup amortization and a single uniform rule; empirical sweeps across $B$ on target FIPS modules remain follow-on work, and high-latency remote network HSMs still benefit from delegated `DKM` or local PCIe HSMs (ADR-08).
 
 ### ADR-08: Auto-Coupled Key Rotation (`r = max(0, 20 - k)`) over Fixed Segment Masks
 
 * **Context:** C2SP FLOE uses a fixed rotation mask `AEAD_ROTATION_MASK = 20` ($2^{20} = 1{,}048{,}576$ segments per key regardless of segment size). This forces operators to reason about two independent knobs (`r` and `CL`) and produces severe wearout cliffs: at 4 KiB segments, FLOE's global $\le 2^{-32}$ budget drops to ~0.125 EiB, while at 4 MiB segments a single AES-GCM key encrypts 4 TiB of data.
 * **Decision:** Couple the epoch shift $r$ deterministically to the chunk-size exponent $k$ via $r = \max(0, 20 - k)$, removing `r` as a user-configurable parameter.
 * **Rationale:**
-  1. **Zero rotation misconfiguration:** Operators pick one profile (`W1-B12`, `W1-B16`, or `W1-B20`) based on I/O and RAM constraints and automatically get optimal 1 MiB epoch amortization.
+  1. **Zero rotation misconfiguration:** Operators pick one profile (`W1-B12`, `W1-B16`, or `W1-B20`) based on I/O and RAM constraints and automatically get uniform 1 MiB epoch amortization.
   2. **Orders-of-magnitude higher wearout headroom:** Compared to FLOE's fixed $r = 20$, WINTER achieves ~**4,112x** more global volume at 4 KiB (`514 EiB` vs. `0.125 EiB`), ~**70,000x** more at 64 KiB (`136 ZiB` vs. `1.99 EiB`), and **> 2,000,000x** more at 1 MiB (`32.0 YiB` vs. `16.0 EiB`).
 * **Trade-offs / Consequences:** On a **remote network HSM** where each `C_DeriveKey` + `C_MessageEncryptInit` round-trip costs milliseconds, rotating every 1 MiB can bottleneck throughput compared to FLOE's once-per-64-GiB-to-1-TiB rotation. Deployments using remote network HSMs for bulk data should either run `StartEnc`/`StartDec` on the HSM and pass `DKM` into a local FIPS software module, or use a local PCIe HSM.
 * **Alternative considered (`r = min(4, max(0, 20 - k))`, capping $m \le 16$):**
@@ -199,8 +191,8 @@ This document records the key cryptographic, systems, and API design decisions b
 * **Context:** Most streaming and envelope formats place random inputs before derived authenticators (`salt || tag`), matching both encryption order (sample `RMS`, then derive `DKM` and `MCV`) and decryption order (read `RMS` before deriving `DKM` to verify `MCV`). Under an ideal DRBG, `MCV || RMS` and `RMS || MCV` are equally indistinguishable from uniform random on the wire (ADR-10), making the field order look arbitrary at first glance.
 * **Decision:** Place the 32-byte PRF output `MCV` ahead of the 32-byte random message salt `RMS`, fixing the 64-byte header layout as `MCV[32] || RMS[32]`.
 * **Rationale:**
-  1. **Leading-byte whitening for range-partitioned storage:** When range-partitioned cloud stores or indexes derive object keys or shard prefixes from leading header bytes, placing the PRF output `MCV` first diffuses biased or structured RNG outputs in `RMS` (without amplifying input min-entropy). Even a single varying bit in `RMS`, `AD`, or `UK` avalanches uniformly across all 32 leading bytes.
-  2. **Resistance to partition hot-spotting:** Under `RMS || MCV`, a malicious encryptor holding `UK` can choose colliding leading bytes in `RMS` in $O(1)$ work to hot-spot storage partitions. Under `MCV || RMS`, forcing a target $b$-bit prefix in a `StartDec`-verified header requires $\Theta(2^b)$ expected classical work per object in the random-oracle model for `SHA-512`.
+  1. **Uniform leading bytes for range-partitioned storage:** Placing the PRF output `MCV` ahead of `RMS` ensures leading header bytes are uniformly distributed whenever `(P, UK, AD, RMS)` is unique (e.g., when unique object identifiers are bound into `AD` or duplicate `MCV` keys are rejected).
+  2. **Higher cost to target shard prefixes:** Unlike `RMS || MCV`—where a malicious encryptor holding `UK` can fix leading `RMS` bytes in $O(1)$ work while varying trailing bytes—`MCV || RMS` raises the expected classical work to force a target $b$-bit prefix in a `StartDec`-verified header across distinct `(P, UK, AD, RMS)` tuples to $\Theta(2^b)$ SHA-512 evaluations per object (raising range-partition targeting cost from $O(1)$ to $\Theta(S)$ for $S$ shards).
   3. **Negligible buffering cost:** Although `StartDec` must read bytes `32..63` (`RMS`) before verifying bytes `0..31` (`MCV`), the entire header is only 64 bytes—one CPU cache line and far smaller than any practical I/O read buffer.
 * **Trade-offs / Consequences:** Reverses the usual input-before-output wire convention, requiring `StartEnc` to compute `MCV` before flushing byte 0 and `StartDec` to buffer all 64 header bytes before starting `HKDF-Extract` (negligible at 64 bytes). Callers using leading header bytes as storage keys must also remember that `MCV` serves strictly as a uniform context-derived identifier/prefix over `(profile, UK, RMS, AD)`, not a content-addressing hash of the ciphertext chunks.
 
@@ -242,12 +234,12 @@ This document records the key cryptographic, systems, and API design decisions b
 
 ### ADR-13: Positionless Context Commitment (`ra-CMT` via 32-Byte `MCV`) vs. Position Commitment (`ra-CMT-p`)
 
-* **Context:** AES-GCM is not key-committing. In `raAE` schemes, full positionless context commitment (`ra-CMT`) ensures a ciphertext cannot decrypt under two different `(profile, UK, RMS, AD)` contexts, while position commitment (`ra-CMT-p`) additionally prevents a malicious encryptor who knows `UK` from crafting a single chunk that decrypts validly at two different chunk positions `CHN_1 != CHN_2`.
+* **Context:** AES-GCM is not key-committing. In `raAE` schemes, positionless context commitment (`ra-CMT`) ensures a fixed header `Hdr = MCV || RMS` cannot open under two distinct `(P, UK, AD)` contexts (implying whole-message `CMT-4` over `(P, UK, AD, M)`), while position commitment (`ra-CMT-p`) additionally prevents a malicious encryptor who knows `UK` from crafting a single chunk that decrypts validly at two distinct chunk positions `CHN_1 != CHN_2`.
 * **Decision:** Provide 128-bit positionless context commitment (`ra-CMT`) via the 32-byte header tag `MCV`, and explicitly document `ra-CMT-p` as a non-goal.
 * **Rationale:**
-  1. **Decouples commitment from AES-GCM:** `MCV = HKDF-Expand(DKM, "WM", 32)` binds `(profile, UK, RMS, AD)` with 128-bit collision resistance at zero per-chunk wire cost.
-  2. **Avoids per-chunk commitment bloat:** Achieving `ra-CMT-p` on top of non-committing AES-GCM requires either a per-chunk commitment tag (adding 16 to 32 bytes to every chunk) or replacing AES-GCM with a non-FIPS committing AEAD.
-* **Trade-offs / Consequences:** Applications whose threat model includes a malicious encryptor attempting chunk-position equivocation must authenticate chunk hashes externally. Also, because `MCV` is a header-only verifier, password-derived `UK`s must use strong stretching (SP 800-132 PBKDF2-HMAC-SHA-512 or Argon2id) to resist offline dictionary attacks against `MCV`.
+  1. **Decouples commitment from AES-GCM:** `MCV = HKDF-Expand(DKM, "WM", 32)` binds `(P, UK, AD)` to `Hdr` with 128-bit classical collision resistance at zero per-chunk wire cost. Within a single epoch ($r > 0$), fixed 9-byte `chunk_ad` already makes position equivocation impossible unless $H = E_{\text{CEK}}(0^{128}) = 0^{128}$ ($2^{128}$ work), so equivocation is strictly cross-epoch (including any distinct pair at $r = 0$).
+  2. **Avoids per-chunk commitment bloat and buffer copies:** Preventing cross-epoch `ra-CMT-p` atop black-box AES-GCM requires embedding cleartext `(CHN, LCF)` per chunk, adding a 16-to-32-byte tag or `0^256` plaintext prefix per chunk (which also forces buffer copies under one-shot AEAD APIs), or replacing AES-GCM with a committing non-FIPS AEAD.
+* **Trade-offs / Consequences:** Applications whose threat model includes a malicious encryptor attempting cross-epoch chunk-position equivocation must authenticate chunk hashes externally. Also, because `MCV` is a header-only verifier, password-derived `UK`s must use strong stretching (SP 800-132 PBKDF2-HMAC-SHA-512 or Argon2id) to resist offline dictionary attacks against `MCV`.
 
 ### ADR-17: 32-Byte `MCV` over 48-Byte or 64-Byte `MCV`
 
@@ -277,4 +269,4 @@ This document records the key cryptographic, systems, and API design decisions b
 * **Rationale:**
   1. **Eliminates error-oracle surface:** Returning a single opaque error prevents accidental side-channel leaks in implementations that might otherwise expose subtle timing or validation distinctions.
   2. **Preserves uniform-random wire framing:** Avoiding in-band length prefixes and parameter headers keeps the wire format indistinguishable from random bytes (ADR-10) and keeps the parser minimal.
-* **Trade-offs / Consequences:** Operators debugging malformed ciphertexts rely on internal telemetry/logging rather than distinct wire-level error codes returned to callers, and multi-member stream adapters must frame member boundaries externally.
+* **Trade-offs / Consequences:** Operators debugging malformed ciphertexts rely on internal telemetry/logging rather than wire-level error codes; deployments rotating `UK` should store an out-of-band `key_id` (optionally bound into `AD`) and, where multi-key trial decryption against `MCV` is unavoidable, bound candidate keys without exposing timing or error distinctions; multi-member stream adapters must frame member boundaries externally.
