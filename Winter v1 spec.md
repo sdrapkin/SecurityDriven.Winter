@@ -227,7 +227,7 @@ Applications packing multiple fields into `AD` SHOULD use canonical encoding (e.
 
 ### 7.3 `StartEnc`, `StartDec`, and `DeriveEpochKey`
 
-Production APIs SHOULD encapsulate `(profile, DKM)` in a typed session handle so callers cannot accidentally mismatch `profile` or `r` across `DeriveEpochKey`, `EncChunk`, and `DecChunk`.
+Below, `Profiles` denotes the 13 profiles of Section 5.1 binding `(label, CL, r)` atomically. Production APIs SHOULD encapsulate `(profile, DKM)` in an opaque, typed session handle so callers cannot mismatch `profile` or `r` across calls, and SHOULD expose raw `DKM` bytes only via explicit delegation helpers (`ExportDKM` / `ImportDKM(profile, dkm)`) rather than default `StartEnc`/`StartDec` return values.
 
 ```text
 function StartEnc(profile_label, UK, AD):
@@ -260,25 +260,25 @@ function StartDec(profile_label, UK, AD, Header):
     return DKM
 
 
-function DeriveEpochKey(DKM, CHN, r):
-    if |DKM| != 64 or CHN < 0 or CHN > 2^64 - 1 or r < 0 or r > 8: return ERROR
-    info = ASCII("WE") || encode_le64(CHN >> r)                      // 10 B
+function DeriveEpochKey(profile, DKM, CHN):
+    if profile not in Profiles or |DKM| != 64 or CHN < 0 or CHN > 2^64 - 1: return ERROR
+    info = ASCII("WE") || encode_le64(CHN >> profile.r)              // 10 B
     return HKDF_Expand_SHA512(prk = DKM, info = info, L = 32)        // 32 B
 ```
 
 ### 7.4 Stateless Random-Access `EncChunk` and `DecChunk`
 
-**Normative Write-Once-Per-`CHN` Invariant:** `EncChunk` is a write-once-position API; callers MUST enforce externally that each `(DKM, CHN)` is encrypted at most once (regardless of `LCF`). Callers MUST NOT retry `EncChunk` with the same `(DKM, CHN)` after any failure; recovery requires a fresh `StartEnc` (retrying downstream transport or storage delivery of an already-encrypted wire chunk is safe).
+**API Safety Tier & Write-Once-Per-`CHN` Invariant:** Whereas `DecChunk` (read-only random access) is safe to expose as a standard concurrent API alongside atomic whole-message `Encrypt`/`Decrypt` and Section 7.5 streaming wrappers, stateless `EncChunk` is a low-level hazardous primitive: production SDKs SHOULD gate `EncChunk` under an explicitly marked low-level/parallel-writer surface rather than exposing it as a default peer of streaming or one-shot APIs. Callers MUST enforce externally that each `(DKM, CHN)` is encrypted at most once (regardless of `LCF`) and MUST NOT retry `EncChunk` with the same `(DKM, CHN)` after any failure; recovery requires a fresh `StartEnc` (retrying downstream transport or storage delivery of an already-encrypted wire chunk is safe).
 
 ```text
 function EncChunk(profile, DKM, CHN, LCF, PTX):
-    if LCF not in {0x00, 0x01} or CHN < 0 or CHN > 2^64 - 1: return ERROR
+    if profile not in Profiles or LCF not in {0x00, 0x01} or CHN < 0 or CHN > 2^64 - 1: return ERROR
     if LCF == 0x00:
-        if CHN == 2^64 - 1 or |PTX| != profile.CL: return ERROR
+        if CHN == 2^64 - 1 or |PTX| != profile.CL: return ERROR    
     else:
         if |PTX| >= profile.CL: return ERROR
 
-    CEK = DeriveEpochKey(DKM, CHN, profile.r)
+    CEK = DeriveEpochKey(profile, DKM, CHN)
     if CEK == ERROR: return ERROR
     res = AES256_GCM_Encrypt_RandomIV(key = CEK, ad = encode_le64(CHN) || LCF, ptx = PTX)
     Zeroize(CEK)
@@ -288,14 +288,14 @@ function EncChunk(profile, DKM, CHN, LCF, PTX):
 
 
 function DecChunk(profile, DKM, CHN, LCF, WireChunk):
-    if LCF not in {0x00, 0x01} or CHN < 0 or CHN > 2^64 - 1: return ERROR
+    if profile not in Profiles or LCF not in {0x00, 0x01} or CHN < 0 or CHN > 2^64 - 1: return ERROR
     S = profile.CL + 28
     if LCF == 0x00:
         if CHN == 2^64 - 1 or |WireChunk| != S: return ERROR
     else:
         if |WireChunk| < 28 or |WireChunk| >= S: return ERROR
 
-    CEK = DeriveEpochKey(DKM, CHN, profile.r)
+    CEK = DeriveEpochKey(profile, DKM, CHN)
     if CEK == ERROR: return ERROR
     PTX = AES256_GCM_Decrypt(
               key = CEK, iv = WireChunk[0..11], ad = encode_le64(CHN) || LCF,
@@ -319,10 +319,11 @@ function DestroyCache(cache):
         DestroyAndZeroize(cache.gcm_ctx); cache.gcm_ctx = null
     cache.has_key = false
 
-function GetGCMContext(cache, DKM, CHN, r):
-    epoch_id = CHN >> r
-    if r == 0 or not cache.has_key or cache.last_epoch_id != epoch_id:
-        CEK = DeriveEpochKey(DKM, CHN, r)
+function GetGCMContext(cache, profile, DKM, CHN):
+    if profile not in Profiles: return ERROR
+    epoch_id = CHN >> profile.r
+    if profile.r == 0 or not cache.has_key or cache.last_epoch_id != epoch_id:
+        CEK = DeriveEpochKey(profile, DKM, CHN)
         if CEK == ERROR: return ERROR
         DestroyCache(cache)
         ctx = AES256_GCM_Init(CEK)
@@ -340,6 +341,7 @@ function StreamEncryptor.Abort(self):
     self.closed = true; Zeroize(self.buf); Zeroize(self.DKM); DestroyCache(self.cache)
 
 function StreamEncryptor.Init(profile, UK, AD):
+    if profile not in Profiles: return ERROR
     (Header, DKM) = StartEnc(profile.label, UK, AD)
     if Header == ERROR: return ERROR
     return (Header, new StreamEncryptor(profile, DKM))
@@ -350,7 +352,7 @@ function StreamEncryptor.Update(self, data):
     for each slice of data filling self.buf up to self.profile.CL:
         if |self.buf| < self.profile.CL: break
         if self.chn == 2^64 - 1: self.Abort(); return ERROR
-        gcm = GetGCMContext(self.cache, self.DKM, self.chn, self.profile.r)
+        gcm = GetGCMContext(self.cache, self.profile, self.DKM, self.chn)
         if gcm == ERROR: self.Abort(); return ERROR
         res = gcm.EncryptRandomIV(ad = encode_le64(self.chn) || 0x00, ptx = self.buf)
         if self.profile.r == 0: DestroyCache(self.cache)
@@ -364,7 +366,7 @@ function StreamEncryptor.Update(self, data):
 function StreamEncryptor.Finalize(self):
     if self.closed: return ERROR
     self.closed = true
-    gcm = GetGCMContext(self.cache, self.DKM, self.chn, self.profile.r)
+    gcm = GetGCMContext(self.cache, self.profile, self.DKM, self.chn)
     if gcm == ERROR: self.Abort(); return ERROR
     res = gcm.EncryptRandomIV(ad = encode_le64(self.chn) || 0x01, ptx = self.buf)
     self.Abort()
@@ -374,6 +376,7 @@ function StreamEncryptor.Finalize(self):
 
 
 function StreamDecryptAll(profile, UK, AD, in_stream, out_stream):
+    if profile not in Profiles: return ERROR
     Header = ReadUpTo(in_stream, 64)
     if Header == IO_ERROR or |Header| != 64: return ERROR
     DKM = StartDec(profile.label, UK, AD, Header)
@@ -392,7 +395,7 @@ function StreamDecryptAll(profile, UK, AD, in_stream, out_stream):
         else:
             Zeroize(DKM); DestroyCache(cache); return ERROR
 
-        gcm = GetGCMContext(cache, DKM, chn, profile.r)
+        gcm = GetGCMContext(cache, profile, DKM, chn)
         if gcm == ERROR: Zeroize(DKM); DestroyCache(cache); return ERROR
         ptx = gcm.Decrypt(
                   iv = chunk[0..11], ad = encode_le64(chn) || lcf,
@@ -518,7 +521,7 @@ Conforming implementations MUST pass all 22 test groups (`TV-01` through `TV-22`
 | `TV-18` | Payload flip | `W1-B16` | Flip bit in `IV`, `CTX`, `TAG` of `TV-03` | `AD_1` | `DecChunk` and stream fail GCM auth. |
 | `TV-19` | Cross-epoch swap | `W1-B16` | Swap `CHN=0` and `CHN=16` in `TV-07` | `AD_1` | `DecChunk` fails GCM auth. |
 | `TV-20` | `CHN == 2^64-1` | `W1-B12`, `W1-B20` | `LCF=0` vs `LCF=1` (`TV-20c`: `W1-B12`, `19` B; `TV-20d`: `W1-B20`) | `AD_1` | Rejects `LCF=0`, accepts `LCF=1`; `TV-20c` and `TV-20d` match §10.3 hex. |
-| `TV-21` | Validation & abort | Various | Bad `UK`/`Header`/labels/non-int `k`/`r`/`LCF`/lengths/bounds; IV fail in `update`/`finalize`; `None` read | `AD_1` | Rejects all invalid inputs; `StreamEncryptor` aborts permanently on error. |
+| `TV-21` | Validation & abort | Various | Bad `UK`/`Header`/profile/labels/non-int `k`/`LCF`/lengths/bounds; IV fail in `update`/`finalize`; `None` read | `AD_1` | Rejects all invalid inputs; `StreamEncryptor` aborts permanently on error. |
 | `TV-22` | `AD` & 1-B stream | `W1-B12` | `100` B (`TV-22-AD111..129`); `4,113` B (`CL + 17`, 1-B streaming, `TV-22-1B`) | `det(111..129)`; `AD_1` | SHA-512 block boundaries & short-read accumulation round-trip; digests match §10.3. |
 
 ### 10.3 Frozen Reference Test Vector Outputs
@@ -722,19 +725,20 @@ def _hkdf_expand_sha512_32(prk: bytes, info: bytes) -> bytes:
     return hmac.new(prk, prf_input, hashlib.sha512).digest()[:CEK_LEN]
 
 
-def derive_epoch_key(dkm: bytes, chn: int, r: int) -> bytes:
+def derive_epoch_key(profile: Profile, dkm: bytes, chn: int) -> bytes:
+    if not isinstance(profile, Profile):
+        raise WinterError("Invalid profile")
     if len(dkm) != DKM_LEN:
         raise WinterError("DKM must be exactly 64 bytes")
     if not isinstance(chn, int) or isinstance(chn, bool) or not (0 <= chn <= MAX_UINT64):
         raise WinterError("CHN out of uint64 range")
-    if not isinstance(r, int) or isinstance(r, bool) or not (0 <= r <= 8):
-        raise WinterError("Shift r must be an integer in [0, 8]")
-    return _hkdf_expand_sha512_32(dkm, b"WE" + struct.pack("<Q", chn >> r))
+    return _hkdf_expand_sha512_32(dkm, b"WE" + struct.pack("<Q", chn >> profile.r))
 
 
 def start_enc(
     profile: Profile, uk: bytes, ad: bytes = b"", *, _test_rms: Optional[bytes] = None
 ) -> Tuple[bytes, bytes]:
+    if not isinstance(profile, Profile): raise WinterError("Invalid profile")
     if len(uk) != UK_LEN:
         raise WinterError("UK must be exactly 32 bytes")
     rms = secrets.token_bytes(RMS_LEN) if _test_rms is None else _test_rms
@@ -747,6 +751,7 @@ def start_enc(
 
 
 def start_dec(profile: Profile, uk: bytes, ad: bytes, header: bytes) -> bytes:
+    if not isinstance(profile, Profile): raise WinterError("Invalid profile")
     if len(uk) != UK_LEN:
         raise WinterError("UK must be exactly 32 bytes")
     if len(header) != HEADER_LEN:
@@ -763,6 +768,7 @@ def start_dec(profile: Profile, uk: bytes, ad: bytes, header: bytes) -> bytes:
 def enc_chunk(
     profile: Profile, dkm: bytes, chn: int, lcf: int, ptx: bytes, *, _test_iv: Optional[bytes] = None
 ) -> bytes:
+    if not isinstance(profile, Profile): raise WinterError("Invalid profile")
     if not isinstance(chn, int) or isinstance(chn, bool) or not (0 <= chn <= MAX_UINT64):
         raise WinterError("CHN out of uint64 range")
     if not isinstance(lcf, int) or isinstance(lcf, bool):
@@ -776,7 +782,7 @@ def enc_chunk(
     else:
         raise WinterError("LCF must be 0 or 1")
 
-    cek = derive_epoch_key(dkm, chn, profile.r)
+    cek = derive_epoch_key(profile, dkm, chn)
     iv = secrets.token_bytes(IV_LEN) if _test_iv is None else _test_iv
     if len(iv) != IV_LEN:
         raise WinterError("IV must be exactly 12 bytes")
@@ -784,6 +790,7 @@ def enc_chunk(
 
 
 def dec_chunk(profile: Profile, dkm: bytes, chn: int, lcf: int, wire_chunk: bytes) -> bytes:
+    if not isinstance(profile, Profile): raise WinterError("Invalid profile")
     if not isinstance(chn, int) or isinstance(chn, bool) or not (0 <= chn <= MAX_UINT64):
         raise WinterError("CHN out of uint64 range")
     if not isinstance(lcf, int) or isinstance(lcf, bool):
@@ -798,7 +805,7 @@ def dec_chunk(profile: Profile, dkm: bytes, chn: int, lcf: int, wire_chunk: byte
     else:
         raise WinterError("LCF must be 0 or 1")
 
-    cek = derive_epoch_key(dkm, chn, profile.r)
+    cek = derive_epoch_key(profile, dkm, chn)
     try:
         return AESGCM(cek).decrypt(wire_chunk[:IV_LEN], wire_chunk[IV_LEN:], struct.pack("<QB", chn, lcf))
     except InvalidTag as exc:
@@ -806,6 +813,7 @@ def dec_chunk(profile: Profile, dkm: bytes, chn: int, lcf: int, wire_chunk: byte
 
 
 def validate_and_index(profile: Profile, total_ciphertext_len: int) -> Tuple[int, int]:
+    if not isinstance(profile, Profile): raise WinterError("Invalid profile")
     if not isinstance(total_ciphertext_len, int) or isinstance(total_ciphertext_len, bool):
         raise WinterError("Ciphertext length must be an integer")
     stride = profile.stride
@@ -833,17 +841,17 @@ def chunk_slice_bounds(profile: Profile, total_ciphertext_len: int, chn: int) ->
 
 
 class _EpochCache:
-    def __init__(self, dkm: bytes, r: int) -> None:
-        self._dkm, self._r = dkm, r
+    def __init__(self, profile: Profile, dkm: bytes) -> None:
+        self._profile, self._dkm = profile, dkm
         self._last_epoch: Optional[int] = None
         self._gcm: Optional[AESGCM] = None
 
     def get(self, chn: int) -> AESGCM:
-        if self._r == 0:
-            return AESGCM(derive_epoch_key(self._dkm, chn, 0))
-        epoch_id = chn >> self._r
+        if self._profile.r == 0:
+            return AESGCM(derive_epoch_key(self._profile, self._dkm, chn))
+        epoch_id = chn >> self._profile.r
         if self._last_epoch != epoch_id or self._gcm is None:
-            self._gcm = AESGCM(derive_epoch_key(self._dkm, chn, self._r))
+            self._gcm = AESGCM(derive_epoch_key(self._profile, self._dkm, chn))
             self._last_epoch = epoch_id
         return self._gcm
 
@@ -865,7 +873,7 @@ class StreamEncryptor:
     ) -> None:
         self.profile = profile
         self.header, dkm = start_enc(profile, uk, ad, _test_rms=_test_rms)
-        self._cache = _EpochCache(dkm, profile.r)
+        self._cache = _EpochCache(profile, dkm)
         self._iv_fn = _test_iv_fn
         self._buf = bytearray()
         self._chn = 0
@@ -943,11 +951,12 @@ def _write_all(stream: _Writer, data: bytes) -> None:
 
 
 def stream_decrypt(profile: Profile, uk: bytes, ad: bytes, in_stream: _Reader, out_stream: _Writer) -> None:
+    if not isinstance(profile, Profile): raise WinterError("Invalid profile")
     header = _read_up_to(in_stream, HEADER_LEN)
     if len(header) != HEADER_LEN:
         raise WinterError("Truncated header")
     dkm = start_dec(profile, uk, ad, header)
-    cache, stride, chn = _EpochCache(dkm, profile.r), profile.stride, 0
+    cache, stride, chn = _EpochCache(profile, dkm), profile.stride, 0
     try:
         while True:
             chunk = _read_up_to(in_stream, stride)
@@ -1041,7 +1050,7 @@ def run_test_suite() -> None:
 
     adh1 = _compute_adh(ad1)
     hdr_ref, dkm_ref = start_enc(p64k, uk, ad1, _test_rms=rms)
-    cek_ep0, cek_ep1 = derive_epoch_key(dkm_ref, 0, p64k.r), derive_epoch_key(dkm_ref, 16, p64k.r)
+    cek_ep0, cek_ep1 = derive_epoch_key(p64k, dkm_ref, 0), derive_epoch_key(p64k, dkm_ref, 16)
 
     assert adh1.hex() == (
         "cd2377027dcda33c11013568faff50dba143db1ed9ad476b6e90908b75c9667b"
@@ -1175,8 +1184,14 @@ def run_test_suite() -> None:
     for lbl in ("W1-B11", "W1-B25", "w1-b16", "W1-B١٢", "W1-B１２", "W1-B1", 123):
         _expect_fail(lambda x=lbl: Profile.from_label(x), f"TV-21b {lbl!r}")  # type: ignore[arg-type]
     _expect_fail(lambda: Profile.from_k(12.5), "TV-21b2")  # type: ignore[arg-type]
-    for bad_r in (-1, 9, True):
-        _expect_fail(lambda x=bad_r: derive_epoch_key(dkm05, 0, x), f"TV-21b3 r={bad_r!r}")
+    for bad_p in ("W1-B12", None, 12):
+        _expect_fail(lambda x=bad_p: derive_epoch_key(x, dkm05, 0), f"TV-21b3 profile={bad_p!r}")  # type: ignore[arg-type]        
+        _expect_fail(lambda x=bad_p: start_enc(x, uk, ad1), f"TV-21b4 profile={bad_p!r}")  # type: ignore[arg-type]
+        _expect_fail(lambda x=bad_p: start_dec(x, uk, ad1, ct03[:64]), f"TV-21b5 profile={bad_p!r}")  # type: ignore[arg-type]
+        _expect_fail(lambda x=bad_p: enc_chunk(x, dkm05, 0, 1, b""), f"TV-21b6 profile={bad_p!r}")  # type: ignore[arg-type]
+        _expect_fail(lambda x=bad_p: dec_chunk(x, dkm05, 0, 1, ct05[64 : 64 + s4k]), f"TV-21b7 profile={bad_p!r}")  # type: ignore[arg-type]
+        _expect_fail(lambda x=bad_p: validate_and_index(x, 92), f"TV-21b8 profile={bad_p!r}")  # type: ignore[arg-type]
+        _expect_fail(lambda x=bad_p: _decrypt_bytes(x, uk, ad1, ct03), f"TV-21b9 profile={bad_p!r}")  # type: ignore[arg-type]
     for lcf in (0x02, 0xFF, True, False):
         _expect_fail(lambda x=lcf: enc_chunk(p4k, dkm05, 0, x, b"x"), "TV-21c")
         _expect_fail(lambda x=lcf: dec_chunk(p4k, dkm05, 0, x, ct05[64 : 64 + s4k]), "TV-21d")
