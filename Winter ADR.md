@@ -204,6 +204,7 @@ This document records the key cryptographic, systems, and API design decisions b
   1. **Exact page alignment:** Plaintext chunks align 1:1 with 4 KiB OS/disk pages, B-tree nodes, and 64 KiB / 1 MiB storage blocks.
   2. **Zero-lookahead streaming decryption:** Reading up to stride $S = CL + 28$ bytes immediately tells the decryptor whether the chunk is non-last (`bytes_read == S`, `LCF = 0x00`) or terminal (`28 <= bytes_read < S`, `LCF = 0x01`) with zero buffering of a second chunk.
   3. **O(1) random-access arithmetic:** Total ciphertext length $L$ uniquely determines chunk count $N = \lfloor (L - 64) / S \rfloor + 1$, exact plaintext length $|M| = (L - 64) - 28N$, and every chunk's byte offset $64 + i \cdot S$ in constant time.
+  4. **Zero-cost belt-and-suspenders `LCF`:** Although canonical framing already determines finality from chunk length ($|C| = S$ vs. $|C| < S$), binding the explicit 1-byte `LCF` into `chunk_ad = encode_le64(CHN) || LCF` adds cryptographic defense-in-depth at zero cost - the 9-byte AAD still fits inside one 16-byte GHASH block ($9 \le 16$ B; zero wire or crypto overhead), keeps stateless `DecChunk` self-contained, and forces AES-GCM to reject truncated streams even if a buggy wrapper treats a full $S$-byte chunk at EOF as final.
 * **Trade-offs / Consequences:** Messages whose plaintext length is an exact multiple of `CL` incur one extra 28-byte empty terminal chunk (0.68% on a 4 KiB message, 0.0027% on a 1 MiB message).
 
 ### ADR-12: 64-Bit `CHN`, 100% Little-Endian Encoding, and 13 Bounded Profiles (3 Defaults)
